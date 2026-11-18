@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "多平台 AI 对话导出器",
-  "version": "2.3.7",
-  "description": "将 ChatGPT、DeepSeek 和 Claude 对话导出为适合 Obsidian 的 Markdown；含图片或附件时打包为 ZIP。各平台使用独立页面适配。",
+  "version": "2.4.1",
+  "description": "将 ChatGPT、DeepSeek 和 Claude 对话导出为适合 Obsidian 的 Markdown；支持图片与普通附件归档、可取消导出及可配置导出选项。",
   "permissions": [
     "contextMenus",
     "storage"
@@ -27,6 +27,11 @@
         "https://claude.ai/*"
       ],
       "js": [
+        "settings.js",
+        "resources.js",
+        "collector.js",
+        "markdown.js",
+        "exporter.js",
         "content.js"
       ],
       "run_at": "document_idle"
