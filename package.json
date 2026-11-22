@@ -1,9 +1,0 @@
-{
-  "name": "multi-ai-conversation-exporter",
-  "version": "2.4.1",
-  "private": true,
-  "description": "Multi-platform AI conversation exporter",
-  "scripts": {
-    "check": "node --check background.js && node --check collector.js && node --check content.js && node --check exporter.js && node --check markdown.js && node --check resources.js && node --check settings.js"
-  }
-}

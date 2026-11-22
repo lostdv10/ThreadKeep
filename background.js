@@ -26,11 +26,11 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       // 菜单项 1：显示导出按钮
-      id: 'cgpt-export-show', title: '显示 AI 对话导出按钮', contexts: ['page'], documentUrlPatterns: PLATFORM_PATTERNS
+      id: 'cgpt-export-show', title: 'ThreadKeep：打开面板', contexts: ['page'], documentUrlPatterns: PLATFORM_PATTERNS
     });
     chrome.contextMenus.create({
       // 菜单项 2：直接开始导出
-      id: 'cgpt-export-start', title: '导出当前 AI 对话到 Obsidian', contexts: ['page'], documentUrlPatterns: PLATFORM_PATTERNS
+      id: 'cgpt-export-start', title: 'ThreadKeep：导出当前对话', contexts: ['page'], documentUrlPatterns: PLATFORM_PATTERNS
     });
   });
 });
@@ -41,6 +41,12 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   chrome.tabs.sendMessage(tab.id, {
     type: info.menuItemId === 'cgpt-export-start' ? 'CGPT_EXPORT_START' : 'CGPT_EXPORT_SHOW'
   });
+});
+
+// ThreadKeep 新增：点击浏览器工具栏里的扩展图标 = 打开面板（在不受支持的页面上发送会失败，忽略即可）
+chrome.action.onClicked.addListener(tab => {
+  if (!tab?.id) return;
+  chrome.tabs.sendMessage(tab.id, { type: 'CGPT_EXPORT_SHOW' }, () => void chrome.runtime.lastError);
 });
 
 // 监听取消消息：中止该 taskId 下所有进行中的 fetch，并清除登记

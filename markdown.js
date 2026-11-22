@@ -27,6 +27,11 @@
         const display = node.matches('.katex-display, mjx-container[display="true"], [data-math-display="true"], math[display="block"]') ||
           node.getAttribute('display') === 'block';
         const safeLatex = latex.replace(/\r\n?/g, '\n');
+        // ThreadKeep 新增：关闭“保留 LaTeX 源码”时，输出公式渲染后的可读文本（取不到则退回源码）
+        if (citationContext.latexSource === false) {
+          const visible = (node.querySelector('.katex-html')?.textContent || latex).trim();
+          return display ? `\n\n${visible}\n\n` : visible;
+        }
         return display ? `\n\n$$\n${safeLatex}\n$$\n\n` : `$${safeLatex}$`;
       }
     }
@@ -59,9 +64,12 @@
     if (tag === 'br') return '\n';
     // 代码块：从 code 的 class 提取语言，输出围栏代码块
     if (tag === 'pre') {
+      // ThreadKeep 新增：关闭“代码块”导出时，用一行说明代替整个代码块
+      if (citationContext.includeCode === false) return '\n\n（代码块已按设置省略）\n\n';
       const code = node.querySelector('code');
       const cls = code?.className || '';
-      const lang = (cls.match(/language-([\w+-]+)/) || [])[1] || '';
+      // ThreadKeep 新增：关闭“保留代码语言标记”时不写语言名
+      const lang = citationContext.codeLang === false ? '' : ((cls.match(/language-([\w+-]+)/) || [])[1] || '');
       return `\n\n\`\`\`${lang}\n${(code || node).textContent.replace(/\n+$/, '')}\n\`\`\`\n\n`;
     }
     // 行内代码：围栏长度取内容中最长反引号序列 +1，必要时加空格，避免内容里的反引号破坏格式
@@ -91,7 +99,11 @@
       const citationMarker = node.matches('[data-citation-id], [data-testid*="citation"], [class*="citation"], [aria-label*="source" i], [aria-label*="来源"]') ||
         !!node.closest('[data-citation-id], [data-testid*="citation"], [class*="citation"], [aria-label*="source" i], [aria-label*="来源"]') ||
         /^\[?\d{1,3}\]?$/.test(label) || !!node.querySelector('sup') || !!node.closest('sup');
-      if (citationMarker && citationContext.enabled !== false && /^https?:\/\//i.test(href)) {
+      // ThreadKeep 新增：引用三种模式 —— footnote 脚注（默认）/ inline 行内链接 / none 完全省略角标
+      // （兼容旧字段：enabled === false 等价于 inline）
+      const citationMode = citationContext.mode || (citationContext.enabled === false ? 'inline' : 'footnote');
+      if (citationMarker && citationMode === 'none' && /^https?:\/\//i.test(href)) return '';
+      if (citationMarker && citationMode === 'footnote' && /^https?:\/\//i.test(href)) {
         // 同一 URL 复用同一个脚注编号，新 URL 则登记并递增；正文输出为 [^n]
         let index = citationContext.byUrl.get(href);
         if (!index) {

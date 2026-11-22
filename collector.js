@@ -327,7 +327,7 @@
           fallbackOccurrences.set(fingerprint, occurrence + 1);
           key = `${fingerprint}\u0000${Math.round(bottomOrder / 16)}\u0000${occurrence}`;
         }
-        if (!snapshots.has(key)) snapshots.set(key, { role: message.role, body: clone, text, bottomOrder, firstSeen: snapshots.size });
+        if (!snapshots.has(key)) snapshots.set(key, { role: message.role, body: clone, text, liveText: message.text, bottomOrder, firstSeen: snapshots.size });
         if (!edges.has(key)) edges.set(key, new Set());
         windowKeys.push(key);
       }
@@ -426,8 +426,9 @@
       orderedKeys.push(...remaining);
     }
     const messages = orderedKeys.map(key => {
-      const { role, body, text } = snapshots.get(key);
-      return { role, body, text };
+      // ThreadKeep 新增：liveText 保留“页面上实时渲染”时的文本，用于之后判断缓存是否过期（见 content.js）
+      const { role, body, text, liveText } = snapshots.get(key);
+      return { role, body, text, liveText };
     });
     return { messages, scanned, complete: reachedTop && scanned < maxPasses, orderConflicts };
   }
