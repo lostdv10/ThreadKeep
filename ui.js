@@ -17,6 +17,22 @@
     } catch (error) { console.error('[ThreadKeep] 无法渲染界面：', error); }
   }
 
+  // 悬浮图标 / 收起按钮的补充样式（和 ui-assets.js 里的主样式一起注入 Shadow DOM）
+  const DOCK_CSS = `
+.tk-fab{position:fixed;z-index:100;right:26px;bottom:112px;width:46px;height:46px;padding:0;border:1px solid var(--line);border-radius:14px;background:linear-gradient(135deg,var(--accent),var(--violet));color:#fff;font:800 16px/1 'DM Mono',ui-monospace,Menlo,Consolas,monospace;letter-spacing:-.5px;cursor:pointer;box-shadow:0 10px 30px #0005;transition:transform .16s,filter .16s}
+.tk-fab:hover{transform:translateY(-2px) scale(1.05);filter:brightness(1.08)}
+.tk-fab:focus-visible,.launch-collapse:focus-visible{outline:2px solid var(--accent2);outline-offset:2px}
+/* 导出进行中且已收起时：图标右上角显示脉冲小圆点 */
+.tk-fab.busy::after{content:'';position:absolute;top:-4px;right:-4px;width:12px;height:12px;border-radius:50%;background:var(--glow);border:2px solid var(--panel);animation:tkPulse 1.1s ease-in-out infinite}
+.v6-launcher .launch-collapse{flex:0 0 auto;width:34px;min-width:0;padding:0;border:1px solid var(--line);background:transparent;color:var(--muted);font-size:17px}
+.v6-launcher .launch-collapse:hover{color:var(--ink);border-color:var(--accent2)}
+@keyframes tkPop{from{opacity:0;transform:translateY(8px) scale(.96)}to{opacity:1;transform:none}}
+@keyframes tkPulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.35);opacity:.6}}
+.tk-fab:not(.hidden),.v6-launcher:not(.hidden){animation:tkPop .18s ease-out}
+@media(max-width:600px){.tk-fab{right:10px;bottom:10px}}
+@media(prefers-reduced-motion:reduce){.tk-fab,.v6-launcher{animation:none!important}.tk-fab.busy::after{animation:none}}
+`;
+
   function create(platformInfo, platform) {
     const assets = globalThis.__TK_ASSETS__;
 
@@ -30,10 +46,12 @@
     try {
       const sheet = new CSSStyleSheet();
       sheet.replaceSync(assets.css);
-      root.adoptedStyleSheets = [sheet];
+      const dockSheet = new CSSStyleSheet();
+      dockSheet.replaceSync(DOCK_CSS);
+      root.adoptedStyleSheets = [sheet, dockSheet];
     } catch (_) {
       const style = document.createElement('style');
-      style.textContent = assets.css;
+      style.textContent = assets.css + DOCK_CSS;
       root.appendChild(style);
     }
     const shell = document.createElement('div');
@@ -49,6 +67,36 @@
     const previewPanel = $('#previewPanel');
     const settingsPanel = $('#settingsPanel');
     const exportButtonText = $('#exportButtonText');
+
+    // ---------- 1.5 常驻入口：默认只显示一个小图标，点开后才显示三个按钮 ----------
+    const launcher = $('#launcher');
+    // 小图标（收起状态下唯一可见的元素）
+    const fab = document.createElement('button');
+    fab.type = 'button';
+    fab.className = 'tk-fab';
+    fab.id = 'tkFab';
+    fab.title = 'ThreadKeep：点击展开';
+    fab.setAttribute('aria-label', '打开 ThreadKeep');
+    fab.setAttribute('aria-expanded', 'false');
+    fab.textContent = 'tk';
+    shell.appendChild(fab);
+    // 收起按钮（加在三个按钮的末尾）
+    const collapseButton = document.createElement('button');
+    collapseButton.type = 'button';
+    collapseButton.className = 'launch-collapse';
+    collapseButton.id = 'launchCollapse';
+    collapseButton.title = '收起';
+    collapseButton.setAttribute('aria-label', '收起 ThreadKeep');
+    collapseButton.textContent = '»';
+    launcher.appendChild(collapseButton);
+    // 展开 / 收起：收起时一并关闭所有窗口（导出若正在进行不会中断，图标上会显示脉冲圆点）
+    function setDockOpen(open) {
+      launcher.classList.toggle('hidden', !open);
+      fab.classList.toggle('hidden', open);
+      fab.setAttribute('aria-expanded', String(open));
+      if (!open) closePanels();
+    }
+    setDockOpen(false);   // 默认收起，只显示图标
     let toastTimer = null;
     let currentSettings = null;
 
@@ -68,6 +116,7 @@
 
     // ---------- 3. 窗口显示 / 关闭 ----------
     function showPanel(panel) {
+      setDockOpen(true);   // 外部（右键菜单、工具栏图标）要求打开窗口时，先确保按钮已展开
       previewPanel.classList.add('hidden');
       settingsPanel.classList.add('hidden');
       panel.classList.remove('hidden');
@@ -135,6 +184,7 @@
       $('#progressLabel').textContent = percent >= 100 ? '导出任务已完成' : labels[step];
     }
     function setRunning(running) {
+      fab.classList.toggle('busy', running);
       exportButtonText.textContent = running ? '取消...' : '导出对话';
     }
     function showResult(kind, title, desc) {
@@ -250,6 +300,8 @@
     root.addEventListener('input', event => { if (event.target.type === 'text') onControlChange(event); });
 
     // ---------- 10. 事件绑定 ----------
+    fab.addEventListener('click', () => setDockOpen(true));
+    collapseButton.addEventListener('click', () => setDockOpen(false));
     $('#launchRead').addEventListener('click', () => { showPanel(previewPanel); hooks.read(); });
     $('#launchExport').addEventListener('click', () => hooks.exportToggle());
     $('#launchSettings').addEventListener('click', () => showPanel(settingsPanel));
@@ -296,6 +348,7 @@
 
     return {
       hooks, ensureAttached, applySettings, toast,
+      expand: () => setDockOpen(true), collapse: () => setDockOpen(false),
       showPreview: () => showPanel(previewPanel), showSettings: () => showPanel(settingsPanel), closePanels,
       readStarted, readProgress, readDone, readFailed, readCancelled,
       exportStarted, setProgress, setRunning, setDetail: text => setCollection(null, null, text),
