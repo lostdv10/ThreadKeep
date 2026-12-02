@@ -1,4 +1,4 @@
-# ThreadKeep v3.0.0
+# ThreadKeep v3.0.2
 
 把 ChatGPT / DeepSeek / Claude 的对话归档为 Markdown 或 ZIP（含图片与附件），适合 Obsidian。
 
@@ -10,10 +10,13 @@
 1. 解压本压缩包。
 2. 打开 `chrome://extensions`（Edge 为 `edge://extensions`），开启右上角「开发者模式」。
 3. 点击「加载已解压的扩展程序」，选择解压后的文件夹。
-4. 打开 chatgpt.com / chat.deepseek.com / claude.ai 上的任意一条对话，右下角会出现三个按钮。
+4. 打开 chatgpt.com / chat.deepseek.com / claude.ai 上的任意一条对话，右下角会出现一个 `tk` 小图标，点击后展开三个按钮；点末尾的「»」收起。
    也可以点击浏览器工具栏里的 ThreadKeep 图标，或在页面右键菜单中选择 ThreadKeep。
 
 ## 三个按钮
+
+默认只显示一个 `tk` 小图标，不占页面空间。点击图标展开下面三个按钮和一个「»」收起按钮；收起时窗口一并关闭，
+导出不会中断（图标右上角会出现脉冲圆点）。每次打开页面都从收起状态开始。
 
 | 按钮 | 行为 |
 | --- | --- |
@@ -51,6 +54,9 @@
 
 - `markdown.js`：增加 代码块开关、代码语言开关、LaTeX 开关，引用增加 `none` 模式。
 - `collector.js`：快照多记录一份 `liveText`，用于判断读取缓存是否过期。
+- `collector.js`（3.0.2）：滚动到底后不再“固定等 250ms 就抓取”，而是反复滚到底，等高度、消息数、最后一条消息约 1 秒无变化才继续；
+  ChatGPT 在扫描开头、DeepSeek/Claude 在扫描结尾各做一次。超过 6 秒仍在变化（例如 AI 仍在生成回复）则放弃等待，并在文档头提示最后几条可能不完整。
+  若某个站点底部加载更慢，可调大 `settleAtBottom` 的 `interval` / `stableRounds`。
 - `background.js`：菜单文案；点击工具栏图标打开面板。
 - `content.js`：整体重写为编排层。导出流程改为 采集 → 资源 → 转换 → 打包 四个阶段，对应界面进度条。
 - 修复：关闭「红色提问标题」时，用户消息中的图片/附件会重复输出一次。

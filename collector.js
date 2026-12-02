@@ -121,6 +121,28 @@
     return root && root.scrollHeight > root.clientHeight + 40 ? root : null;
   }
 
+  // ThreadKeep 新增：滚动到底部，并等待“底部内容真正加载稳定”后才返回。
+  // 背景：刚滚到底时页面（尤其是 ChatGPT 的虚拟列表）往往还没渲染完，立刻抓取会漏掉最新的几条消息，
+  // 而且 scrollHeight 在渲染完成后还会变化，所以不能只滚一次、等固定时间。
+  // 做法：反复滚到最底，每隔 interval 毫秒取一次“签名”（高度 + 消息数 + 最后一条消息长度），
+  // 连续 stableRounds 次不变（默认 250ms × 3，加上首次取样共约 1 秒无变化）才认为稳定；
+  // 超过 timeout 仍在变化（例如 AI 还在生成回复）则放弃等待。底部加载更慢的页面可调大 interval / stableRounds。
+  //   scrollToBottom：把滚动位置设为最底；signature：返回当前状态签名；onTick：每轮回调（可在其中抛错以取消）
+  // 返回 true=已稳定，false=超时仍在变化。
+  async function settleAtBottom({ scrollToBottom, signature, onTick = () => {}, timeout = 6000, interval = 250, stableRounds = 3 }) {
+    const started = Date.now();
+    let last = null, stable = 0;
+    while (Date.now() - started < timeout) {
+      scrollToBottom();
+      await new Promise(resolve => setTimeout(resolve, interval));
+      const current = signature();
+      if (current === last) { if (++stable >= stableRounds) return true; }
+      else { stable = 0; last = current; }
+      onTick();
+    }
+    return false;
+  }
+
   // DeepSeek / Claude 历史遍历：从顶部向下逐屏滚动，每屏采集一次，合并虚拟列表中分批渲染的消息。
   // 返回 {messages, scanned(扫描轮数), complete(是否到达底部)}
   async function collectPlatformMessagesAcrossHistory(onProgress = () => {}) {
@@ -130,6 +152,7 @@
     const originalTop = rootScroller ? (window.scrollY || scroller?.scrollTop || 0) : (scroller?.scrollTop || 0);
     const collected = new Map();
     let passes = 0, reachedBottom = false;
+    let bottomSettled = false;   // ThreadKeep 新增：底部内容是否已确认加载稳定
     const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
     // 统一的滚动读写辅助：兼容“页面根滚动”和“元素内部滚动”两种情况
     const setTop = value => { if (!scroller) return; if (rootScroller) window.scrollTo(0, value); else scroller.scrollTop = value; };
@@ -165,7 +188,18 @@
         passes++;
         onProgress({ passes, messages: collected.size });
         const max = getMax(), top = getTop();
-        if (top >= max - 4) { reachedBottom = true; break; }
+        if (top >= max - 4) {
+          // ThreadKeep 新增：到底后不要立刻结束，先等底部内容加载稳定再采集一次；
+          // 若等待期间内容变长、已不在底部，则继续往下扫（循环有 300 轮上限，不会死循环）
+          bottomSettled = await settleAtBottom({
+            scrollToBottom: () => setTop(getMax()),
+            signature: () => { const live = collectPlatformMessages(); const last = live[live.length - 1]; return `${scroller.scrollHeight}|${live.length}|${last ? last.text.length : 0}`; },
+            onTick: () => onProgress({ passes, messages: collected.size, phase: 'bottom' })
+          });
+          collectViewport();
+          if (getTop() >= getMax() - 4) { reachedBottom = true; break; }
+          continue;
+        }
         const step = Math.max(180, Math.floor((scroller.clientHeight || window.innerHeight || 700) * 0.72));
         const next = Math.min(max, top + step);
         if (next <= top) break;
@@ -177,7 +211,7 @@
       // 无论成功失败都恢复用户原来的滚动位置
       setTop(originalTop);
     }
-    return { messages: Array.from(collected.values()), scanned: passes, complete: reachedBottom };
+    return { messages: Array.from(collected.values()), scanned: passes, complete: reachedBottom, bottomSettled };
   }
 
   // ChatGPT 采集当前已渲染消息（其他平台直接转调 collectPlatformMessages）
@@ -286,6 +320,7 @@
     let scanned = 0;
     let reachedTop = false;
     let topStable = 0;
+    let bottomSettled = false;   // ThreadKeep 新增：底部内容是否已确认加载稳定
 
     // 抓取当前视口：克隆消息节点、固化图片真实地址/尺寸（因为克隆后脱离页面），并生成稳定键，同时记录相邻顺序
     const capture = () => {
@@ -346,8 +381,13 @@
     try {
       // 关闭平滑滚动，保证 scrollTop 立即生效；先跳到底部再向上扫描
       scroller.style.scrollBehavior = 'auto';
-      scroller.scrollTop = scroller.scrollHeight;
-      await waitForTimeline(250);
+      // ThreadKeep 修改：原来是“滚到底 -> 固定等 250ms -> 抓取”，刚滚到底时页面常常还没渲染完，会漏掉最新消息。
+      // 现在改为反复滚到底，等高度、消息数、最后一条消息都稳定后才抓取第一屏。
+      bottomSettled = await settleAtBottom({
+        scrollToBottom: () => { scroller.scrollTop = scroller.scrollHeight; },
+        signature: () => { const live = collectMessages(); const last = live[live.length - 1]; return `${scroller.scrollHeight}|${live.length}|${last ? last.text.length : 0}`; },
+        onTick: () => onProgress({ passes: 0, messages: snapshots.size, phase: 'bottom' })
+      });
       capture();
       // 每轮向上滚动约 72% 视口高度并抓取；到达顶部后再等待一会儿，看是否还会加载更早历史
       for (let pass = 0; pass < maxPasses; pass++) {
@@ -430,7 +470,7 @@
       const { role, body, text, liveText } = snapshots.get(key);
       return { role, body, text, liveText };
     });
-    return { messages, scanned, complete: reachedTop && scanned < maxPasses, orderConflicts };
+    return { messages, scanned, complete: reachedTop && scanned < maxPasses, orderConflicts, bottomSettled };
   }
 
     // 对外暴露的方法

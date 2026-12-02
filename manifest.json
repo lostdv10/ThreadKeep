@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ThreadKeep",
-  "version": "3.0.0",
+  "version": "3.0.2",
   "description": "把 ChatGPT / DeepSeek / Claude 的对话归档为 Markdown 或 ZIP（含图片与附件），适合 Obsidian。",
   "permissions": ["contextMenus", "storage"],
   "host_permissions": [

@@ -11,7 +11,7 @@
     host === 'chat.deepseek.com' ? 'deepseek' : host === 'claude.ai' ? 'claude' : null;
   if (!platform || window.__threadKeepInstalled) return;
   window.__threadKeepInstalled = true;
-  const VERSION = '3.0.0';
+  const VERSION = '3.0.2';
 
   // 各平台的显示名、助手标题名、标题回退值
   const platformInfo = {
@@ -139,7 +139,7 @@
     task.promise = (async () => {
       ui.readStarted();
       try {
-        const history = await collectHistory(checkCancelled, ({ passes, messages: count }) => ui.readProgress(`已扫描 ${passes} 轮 · 识别 ${count} 条消息…`));
+        const history = await collectHistory(checkCancelled, ({ passes, messages: count, phase }) => ui.readProgress(phase === 'bottom' ? '正在等待页面底部内容加载完成…' : `已扫描 ${passes} 轮 · 识别 ${count} 条消息…`));
         if (settings.historyMode === 'auto') rememberPage(history);
         const stats = summarizePage(history.messages);
         const note = settings.historyMode === 'loaded'
@@ -193,9 +193,9 @@
         ui.setDetail(`已复用 ${Math.max(1, Math.round((Date.now() - pageCache.time) / 60000))} 分钟内读取的页面状态，跳过重复滚动。`);
       } else {
         ui.setDetail(platform === 'chatgpt' ? '正在扫描对话历史…' : '正在读取页面消息…');
-        history = await collectHistory(checkCancelled, ({ passes, messages: count }) => {
+        history = await collectHistory(checkCancelled, ({ passes, messages: count, phase }) => {
           progress(collectPercent(passes));
-          ui.setDetail(`已扫描 ${passes} 轮 · 识别 ${count} 条消息…`);
+          ui.setDetail(phase === 'bottom' ? '正在等待页面底部内容加载完成…' : `已扫描 ${passes} 轮 · 识别 ${count} 条消息…`);
         });
         if (settings.historyMode === 'auto') rememberPage(history);
       }
@@ -375,6 +375,8 @@
         `> 导出消息：${messages.length} 条`,
         ...(platform === 'chatgpt' ? [`> 图片分类：用户上传 ${imageCounters['user-uploaded']} 张 / 助手生成 ${imageCounters['assistant-generated']} 张 / 引用或嵌入 ${imageCounters.referenced} 张`] : []),
         ...(history.scanned ? [`> 历史扫描：${history.scanned} 轮；${history.complete ? '已遍历到页面底部' : '未能确认遍历到页面底部'}`] : []),
+        // ThreadKeep 新增：滚到底后页面内容超时仍在变化（如 AI 仍在生成回复），提示最新消息可能不完整
+        ...(history.bottomSettled === false ? ['> 注意：滚动到底部后页面内容仍在变化（可能仍在生成回复），最后几条消息可能不完整。'] : []),
         ...(history.orderConflicts ? [`> 顺序约束冲突：${history.orderConflicts} 条消息采用位置回退排序，请核对该部分`] : []),
         `> 采集方式：${settings.historyMode === 'loaded' ? '仅当前已加载消息' : '自动遍历历史'}${reused ? '（复用已读取的页面状态）' : ''}`,
         ...(platform === 'chatgpt' ? [`> 图片和附件：${assetLine}`] : []),
