@@ -9,6 +9,326 @@
 
 
 
+  // ===================== ThreadKeep 新增：代码块头部 / 链接清理 / 卡片图示 =====================
+
+  // 代码块头部的语言标签 -> 围栏语言名（“纯文本”→ text，“C”→ c，“C++”→ cpp ……）；认不出来则返回空串
+  function normalizeCodeLang(label) {
+    const raw = String(label || '').replace(/\s+/g, ' ').trim();
+    if (!raw) return '';
+    const key = raw.toLowerCase();
+    const map = { '纯文本': 'text', 'plain text': 'text', 'plaintext': 'text', 'text': 'text', 'c++': 'cpp', 'c#': 'csharp', 'shell': 'bash',
+      'sh': 'bash', 'javascript': 'js', 'typescript': 'ts', 'markdown': 'md', 'objective-c': 'objc', 'html/xml': 'html' };
+    if (map[key]) return map[key];
+    return /^[a-z0-9+#._-]{1,20}$/.test(key) ? key : '';
+  }
+  const BLOCK_TAG = /^(div|section|article|header|footer|main|aside|figure|figcaption)$/;
+  const SEMANTIC_BLOCKS = 'p,ul,ol,li,h1,h2,h3,h4,h5,h6,pre,table,blockquote,iframe,hr';
+  // 判断一个元素是不是“代码块头部”：块级、带按钮或图标（复制 / 折叠）、文字很短且只有一行（如“C”“纯文本”）。返回标签文字，不是则返回 null
+  function codeHeaderLabel(el) {
+    if (!el || el.nodeType !== 1 || !BLOCK_TAG.test(el.tagName.toLowerCase())) return null;
+    if (!el.querySelector('button, svg') || el.querySelector(SEMANTIC_BLOCKS + ', img, a, code')) return null;
+    // 标签文字要先排除按钮和图标：复制按钮常带“复制代码”之类的文字，否则标签会变成“C复制代码”
+    const copy = el.cloneNode(true);
+    copy.querySelectorAll('button, svg, [aria-hidden="true"]').forEach(node => node.remove());
+    const text = (copy.textContent || '').replace(/\s+/g, ' ').trim();
+    return text && text.length <= 24 ? text : null;
+  }
+  // 判断一个元素是不是“代码块主体”：它本身是 pre / code，或者里面除了一段代码之外没有别的文字
+  function isCodeBody(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'pre') return true;
+    const code = tag === 'code' ? el : el.querySelector('pre, code');
+    return !!code && (el.textContent || '').trim() === (code.textContent || '').trim();
+  }
+  // 输出围栏代码块：去掉首尾多余空行；内容里若有 ``` 则自动加长围栏
+  function fencedBlock(text, lang) {
+    const body = String(text).replace(/\r\n?/g, '\n').replace(/^\n+/, '').replace(/\s+$/, '');
+    const runs = body.match(/`{3,}/g) || [];
+    const fence = '`'.repeat(Math.max(3, ...runs.map(run => run.length + 1)));
+    return `\n\n${fence}${lang || ''}\n${body}\n${fence}\n\n`;
+  }
+  // 去掉链接里 ChatGPT 自动加的追踪参数 utm_source=chatgpt.com
+  function cleanHref(href) {
+    try {
+      const url = new URL(href);
+      if (!/^https?:$/.test(url.protocol) || url.searchParams.get('utm_source') !== 'chatgpt.com') return href;
+      url.searchParams.delete('utm_source');
+      return url.toString().replace(/\?(?=#|$)/, '');
+    } catch (_) { return href; }
+  }
+  // 只有 blob: 或 OpenAI 自家域名的链接才可能是“附件”；其他站点的网页链接（哪怕以 .html / .pdf / .h 结尾）都是普通链接
+  function isOwnAssetUrl(href) {
+    try {
+      const url = new URL(href, location.href);
+      if (url.protocol === 'blob:') return true;
+      return url.protocol === 'https:' && (url.hostname === location.hostname || /(^|\.)(chatgpt\.com|openai\.com|oaiusercontent\.com)$/i.test(url.hostname));
+    } catch (_) { return false; }
+  }
+
+  // 布局方向：row（横排的格子）/ column（竖排）/ null。
+  // 优先读采集阶段在页面上实际量到的标记 data-tk-layout（克隆出来的节点没有样式，必须靠它）；
+  // 其次看节点是否仍在页面上（直接读计算样式）；最后退回 class / 行内样式里的 flex、grid 提示
+  function layoutOf(node) {
+    const tagged = node.getAttribute?.('data-tk-layout');
+    if (tagged) return tagged;
+    try {
+      if (node.isConnected) {
+        const cs = getComputedStyle(node);
+        if (/flex/.test(cs.display)) return /^column/.test(cs.flexDirection) ? 'column' : 'row';
+        if (/grid/.test(cs.display)) return cs.gridTemplateColumns.split(' ').filter(Boolean).length > 1 ? 'row' : 'column';
+        return null;
+      }
+    } catch (_) { /* 取样式失败则走下面的提示 */ }
+    const cls = String(node.getAttribute?.('class') || ''), style = String(node.getAttribute?.('style') || '');
+    if (/display:\s*(inline-)?flex/i.test(style)) return /flex-direction:\s*column/i.test(style) ? 'column' : 'row';
+    if (/(^|\s)flex(\s|$)/.test(cls)) return /(^|\s)flex-col(\s|$)/.test(cls) ? 'column' : 'row';
+    if (/(^|\s)grid-cols-(\d+)/.test(cls) && Number(/grid-cols-(\d+)/.exec(cls)[1]) > 1) return 'row';
+    return null;
+  }
+  // 箭头 / 连接符（流程图里的 ↓ →）：它们常被标成 aria-hidden，不能和其他界面噪音一起丢掉
+  const CONNECTOR = /^[\s↓↑→←↔↕⇒⇐⇔⇓⇑▼▲▶◀➜➔⟶⟵]+$/;
+  // 判断是否为“卡片图示”：纯 div 搭出来的图示（没有段落 / 列表 / 表格 / 代码等语义块），且至少有 3 个带文字的块级叶子
+  function isWidget(node) {
+    if (!BLOCK_TAG.test(node.tagName.toLowerCase())) return false;
+    if (node.querySelector(SEMANTIC_BLOCKS + ', pre, code, math, .katex')) return false;
+    if ((node.textContent || '').length > 800) return false;
+    let leaves = 0;
+    for (const el of node.querySelectorAll('div, section, article')) {
+      if (!el.querySelector('div, section, article') && (el.textContent || '').trim()) leaves++;
+    }
+    return leaves >= 3;
+  }
+  // 卡片图示 -> 若干行文字：竖排容器逐行输出；横排容器合并成一行（4 个以上的极短格子视为“位序列”，用代码样式）；
+  // 夹在内容之间、本身没有文字的元素（箭头图标）输出为 ↓
+  function widgetLines(node, imageMap, ctx) {
+    const tag = node.nodeType === 1 ? node.tagName.toLowerCase() : '';
+    if (node.nodeType === 3) { const t = node.nodeValue.replace(/\s+/g, ' ').trim(); return t ? [t] : []; }
+    if (node.nodeType !== 1) return [];
+    const text = (node.textContent || '').trim();
+    if (['button', 'script', 'style'].includes(tag)) return [];
+    if (!text && (tag === 'svg' || node.getAttribute('aria-hidden') === 'true')) return null;   // 无文字的装饰元素：由上层判断是不是箭头
+    if (node.getAttribute('aria-hidden') === 'true' && CONNECTOR.test(text)) return [text.replace(/\s+/g, '')];
+    if (node.getAttribute('aria-hidden') === 'true') return [];
+    const kids = Array.from(node.childNodes).filter(n => n.nodeType === 1 || (n.nodeType === 3 && n.nodeValue.trim()));
+    // 没有块级子元素：这是一个“叶子”，按行内内容输出一行
+    if (!kids.some(n => n.nodeType === 1 && BLOCK_TAG.test(n.tagName.toLowerCase()))) {
+      let line = markdownChildren(node, imageMap, ctx).replace(/\s+/g, ' ').trim();
+      const role = node.getAttribute('role');
+      if (/^(radio|checkbox|option)$/.test(role || '') || node.hasAttribute('aria-checked')) {
+        const on = node.getAttribute('aria-checked') === 'true' || node.getAttribute('aria-selected') === 'true';
+        line = `${role === 'checkbox' ? (on ? '☑' : '☐') : (on ? '●' : '○')} ${line}`;
+      }
+      return line ? [line] : [];
+    }
+    const parts = kids.map(n => widgetLines(n, imageMap, ctx));
+    const isRow = layoutOf(node) === 'row';
+    // 夹在两块内容之间、本身没有文字的装饰元素（svg / aria-hidden 的箭头图标）：竖排输出 ↓，横排输出 →
+    const hasBefore = i => parts.slice(0, i).some(p => p && p.length);
+    const hasAfter = i => parts.slice(i + 1).some(p => p && p.length);
+    const cells = [];
+    parts.forEach((p, i) => {
+      if (p === null) { if (hasBefore(i) && hasAfter(i)) cells.push([isRow ? '→' : '↓']); }
+      else if (p.length) cells.push(p);
+    });
+    const lines = [];
+    if (isRow && cells.length > 1) {
+      const isArrow = c => c.length === 1 && c[0] === '→';
+      const plain = cells.filter(c => !isArrow(c)).map(c => c.join(' · ').replace(/\*\*/g, ''));
+      // 4 个以上、每个不超过 4 个字符的格子：典型的位 / 字节序列，输出成一段行内代码
+      if (!cells.some(isArrow) && plain.length >= 4 && plain.every(c => c.length <= 4)) {
+        lines.push('`' + plain.join(' ') + '`');
+      } else {
+        let text = '';
+        cells.forEach((c, i) => { text += isArrow(c) ? ' → ' : (i && !isArrow(cells[i - 1]) ? ' ｜ ' : '') + c.join(' · '); });
+        lines.push(text);
+      }
+    } else {
+      cells.forEach(c => lines.push(...c));
+    }
+    return lines;
+  }
+  function renderWidget(node, imageMap, ctx) {
+    const lines = (widgetLines(node, imageMap, ctx) || []).filter(Boolean);
+    if (!lines.length) return '';
+    return '\n\n' + lines.map(line => `> ${line}`).join('  \n') + '\n\n';   // 引用块 + 行尾两个空格：保持“一格一行”
+  }
+
+  // ===================== ThreadKeep 新增（3.2）：ChatGPT 新版“组件化”卡片 =====================
+  // 新版页面里的流程图 / 测验 / 对比 / 字段示意等卡片，都带 data-d-component（box / row / grid / badge / radio / divider / icon …）
+  // 和 data-d-direction，结构是确定的，不需要再靠布局猜测。整张卡片转成一个引用块，一行对应一个元素。
+  const dcomp = el => (el && el.nodeType === 1 && el.getAttribute('data-d-component')) || '';
+  const isDilCard = el => dcomp(el) === 'box' && el.hasAttribute('data-d-has-border');   // 卡片根：带边框的 box
+  const isBadge = el => dcomp(el) === 'badge';
+  const DIL_BLOCK = /^(box|row|grid|grid-item|badge|divider|radio-group|radio|table|list|icon)$/;
+  const isBlockChild = n => n.nodeType === 1 && (BLOCK_TAG.test(n.tagName.toLowerCase()) ||
+    /^(p|ul|ol|li|h[1-6]|table|pre|blockquote|label|hr)$/.test(n.tagName.toLowerCase()) || DIL_BLOCK.test(dcomp(n)));
+
+  // 徽标：来源徽标（带站点图标，如“Developer Help +1”）输出为 〔名称 +N · 域名〕——原始链接页面里没有，只能保留名称和域名；
+  // 普通徽标（“串口通信”“校验通过”）输出为行内代码
+  function inlineBadge(node) {
+    const favicon = node.querySelector('img');
+    const texts = Array.from(node.querySelectorAll('[data-d-component="text"]')).map(t => t.textContent.trim()).filter(Boolean);
+    if (favicon) {
+      let domain = '';
+      try { domain = (new URL(favicon.getAttribute('src')).searchParams.get('domain') || '').replace(/^https?:\/\//, '').replace(/\/.*$/, ''); } catch (_) { /* 取不到域名就只显示名称 */ }
+      const name = texts[0] || domain;
+      if (!name) return '';
+      return `〔${name}${texts.length > 1 ? ' ' + texts.slice(1).join('') : ''}${domain && domain !== name ? ' · ' + domain : ''}〕`;
+    }
+    const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    return text ? '`' + text.replace(/`/g, "'") + '`' : '';
+  }
+  // 箭头图标：按 svg 路径识别方向（↓ → ↕），认不出来则按所在容器方向（横排 →，竖排 ↓）
+  function iconGlyph(el, row) {
+    const svg = el.matches && el.matches('svg') ? el : el.querySelector('svg');
+    const d = (svg && svg.querySelector('path') && svg.querySelector('path').getAttribute('d')) || '';
+    if (/^M12\.707 18\.707/.test(d)) return '↓';
+    if (/^M18\.707 12\.707/.test(d)) return '→';
+    if (/^M3\.61/.test(d)) return '↕';
+    return row ? '→' : '↓';
+  }
+  // 横排的一行：内容用 ｜ 分隔；徽标 / 图片紧跟前一项；箭头图标变成 →；4 个以上、每个不超过 4 字符的格子视为位序列
+  function rowLine(cells) {
+    const texts = cells.map(c => c.arrow ? null : c.lines.filter(Boolean).join(' · '));
+    const content = texts.filter(Boolean);
+    if (!content.length) return '';
+    const hasArrow = cells.some(c => c.arrow);
+    if (content.length === 1 && !hasArrow) return content[0];
+    const plain = content.map(t => t.replace(/\*\*/g, ''));
+    if (!hasArrow && plain.length >= 4 && plain.every(t => t.length <= 4)) return '`' + plain.join(' ') + '`';
+    let out = '';
+    cells.forEach((cell, i) => {
+      if (cell.arrow) { out += ` ${cell.arrow} `; return; }
+      const text = texts[i];
+      if (!text) return;
+      if (out && !(i > 0 && cells[i - 1].arrow)) out += (/^`[^`]+`$/.test(text) || /^!\[/.test(text) || /^!\[/.test(out)) ? ' ' : ' ｜ ';
+      out += text;
+    });
+    return out.trim();
+  }
+  // 网格：按 grid-template-columns 的列数和每项的 span 排成若干行（字段示意图：SOF / ID / RTR …）
+  function gridLines(node, kids, parts) {
+    const cols = Number((/repeat\((\d+)/.exec(node.getAttribute('style') || '') || [])[1]) || kids.length || 1;
+    const items = kids.map((kid, i) => ({
+      span: Math.min(cols, Number((/--grid-item-column:\s*span\s*(\d+)/.exec((kid.getAttribute && kid.getAttribute('style')) || '') || [])[1]) || 1),
+      text: (parts[i] || []).filter(Boolean).join(' · ')
+    })).filter(item => item.text);
+    const rows = [];
+    let row = [], used = 0;
+    for (const item of items) {
+      if (used + item.span > cols && row.length) { rows.push(row); row = []; used = 0; }
+      row.push(item.text); used += item.span;
+    }
+    if (row.length) rows.push(row);
+    return rows.map(r => r.join(' ｜ '));
+  }
+  // 卡片 -> 行数组（'' 表示段落分隔）。返回 null 表示“只有图标、没有文字”（交给上一层决定是不是箭头）
+  function dilLines(node, imageMap, ctx, root = false) {
+    if (node.nodeType === 3) { const t = node.nodeValue.replace(/\s+/g, ' ').trim(); return t ? [t] : []; }
+    if (node.nodeType !== 1) return [];
+    const tag = node.tagName.toLowerCase(), comp = dcomp(node);
+    if (['script', 'style', 'button'].includes(tag)) return [];
+    if (tag === 'svg') return null;
+    const text = (node.textContent || '').trim();
+    if (!text && node.querySelector('svg') && !node.querySelector('img')) return null;
+    if (comp === 'divider') return [''];
+    if (isBadge(node)) { const badge = inlineBadge(node); return badge ? [badge] : []; }
+    // 选项（测验）：- ○ 文字（选中为 ●）
+    if (comp === 'radio') {
+      const control = node.querySelector('[role="radio"], [role="checkbox"]');
+      const on = !!control && control.getAttribute('aria-checked') === 'true';
+      const copy = node.cloneNode(true);
+      copy.querySelectorAll('button').forEach(b => b.remove());
+      const label = copy.textContent.replace(/\s+/g, ' ').trim();
+      const mark = control && control.getAttribute('role') === 'checkbox' ? (on ? '☑' : '☐') : (on ? '●' : '○');
+      return label ? [`- ${mark} ${label}`] : [];
+    }
+    // 卡片里的标题（h1 / h2）只是版式，不能成为文档标题，否则会污染大纲：一律改成粗体行
+    if (/^h[1-6]$/.test(tag) || comp === 'title') {
+      const title = markdownChildren(node, imageMap, ctx).replace(/\s+/g, ' ').trim().replace(/^\*\*(.+)\*\*$/, '$1');
+      return title ? [`**${title}**`] : [];
+    }
+    // 表格 / 列表 / 代码块 / 引用：交给常规转换，再拆成行
+    if (/^(table|ul|ol|pre|blockquote)$/.test(tag) || comp === 'table' || comp === 'list') {
+      ctx.dilDepth = (ctx.dilDepth || 0) + 1;
+      let md;
+      try { md = markdownNode(node, imageMap, ctx); } finally { ctx.dilDepth--; }
+      return md.trim() ? md.trim().split('\n') : [];
+    }
+    // 图片框（搜索结果缩略图）：输出图片，并带上 Obsidian 的宽度写法 ![alt|108](…)
+    if (node.hasAttribute('data-d-image-frame')) {
+      // 去掉图片来源注释（缩略图都是“引用或嵌入”）；alt 里的 | 会和 Obsidian 的 ![alt|宽度] 写法混淆，换成 -
+      let line = markdownChildren(node, imageMap, ctx).replace(/<!--[\s\S]*?-->/g, '').replace(/\s+/g, ' ').trim();
+      const width = (/max-width:\s*(\d+)px/.exec(node.getAttribute('style') || '') || [])[1];
+      line = line.replace(/!\[([^\]]*)\]\(/g, (m, alt) => `![${alt.replace(/\s*\|\s*/g, ' - ')}${width ? '|' + width : ''}](`);
+      return line ? [line] : [];
+    }
+    if (node.getAttribute('aria-hidden') === 'true') return [];
+    const kids = Array.from(node.childNodes).filter(n => n.nodeType === 1 || (n.nodeType === 3 && n.nodeValue.trim()));
+    // 叶子：没有块级子元素，整体当作一行行内内容
+    if (!kids.some(isBlockChild)) {
+      const line = markdownChildren(node, imageMap, ctx).replace(/\s+/g, ' ').trim();
+      return line ? [line] : [];
+    }
+    const parts = kids.map(n => dilLines(n, imageMap, ctx));
+    if (comp === 'grid') return gridLines(node, kids, parts);
+    const isRow = comp === 'row' || node.getAttribute('data-d-direction') === 'row';
+    // 夹在两块内容之间、只有图标的元素 = 箭头
+    const before = i => parts.slice(0, i).some(p => p && p.some(Boolean));
+    const after = i => parts.slice(i + 1).some(p => p && p.some(Boolean));
+    const cells = [];
+    parts.forEach((p, i) => {
+      if (p === null) { if (before(i) && after(i)) cells.push({ arrow: iconGlyph(kids[i], isRow) }); }
+      else if (p.length) cells.push({ lines: p });
+    });
+    if (isRow) { const line = rowLine(cells.filter(c => c.arrow || c.lines.some(Boolean))); return line ? [line] : []; }
+    // 竖排里“名称 + 说明”这类 2~3 行很短的内容合并成一行（卡片根除外）
+    const single = cells.filter(c => c.lines && c.lines.some(Boolean));
+    if (!root && cells.length === single.length && single.length >= 2 && single.length <= 3 &&
+      single.every(c => c.lines.filter(Boolean).length === 1 && !/^(- |\||!\[|>)/.test(c.lines.find(Boolean)))) {
+      const joined = single.map(c => c.lines.find(Boolean)).join(' · ');
+      if (joined.length <= 90) return [joined];
+    }
+    return cells.flatMap(c => c.arrow ? [c.arrow] : c.lines);
+  }
+  // 整张卡片 -> 引用块（同一段落内的行末加两个空格保持换行；表格、列表、代码块行不加）
+  function renderDilCard(node, imageMap, ctx) {
+    ctx.dilDepth = (ctx.dilDepth || 0) + 1;
+    let lines;
+    try { lines = dilLines(node, imageMap, ctx, true) || []; } finally { ctx.dilDepth--; }
+    const cleaned = [];
+    for (const line of lines) { if (line === '' && (!cleaned.length || cleaned[cleaned.length - 1] === '')) continue; cleaned.push(line); }
+    while (cleaned.length && cleaned[cleaned.length - 1] === '') cleaned.pop();
+    if (!cleaned.length) return '';
+    const plain = x => x !== undefined && x !== '' && !/^(\||- |\d+\. |`{3,}|~{3,}|#)/.test(x);
+    let inFence = false;
+    const quoted = cleaned.map((line, i) => {
+      if (/^\s*(`{3,}|~{3,})/.test(line)) inFence = !inFence;
+      return (line === '' ? '>' : '> ' + line) + (!inFence && plain(line) && plain(cleaned[i + 1]) ? '  ' : '');
+    });
+    return '\n\n' + quoted.join('\n') + '\n\n';
+  }
+
+  // 按“子节点列表”转换，并识别“代码块头部 + 代码块主体”的搭配：头部的文字（C / 纯文本 ……）作为围栏语言，不再单独输出
+  function markdownChildren(node, imageMap, ctx) {
+    const nodes = Array.from(node.childNodes);
+    let out = '';
+    for (let i = 0; i < nodes.length; i++) {
+      const child = nodes[i];
+      if (child.nodeType === 1) {
+        const label = codeHeaderLabel(child);
+        if (label !== null) {
+          let next = i + 1;
+          while (next < nodes.length && nodes[next].nodeType === 3 && !nodes[next].nodeValue.trim()) next++;
+          if (nodes[next] && isCodeBody(nodes[next])) { ctx.pendingCodeLang = label; continue; }
+        }
+      }
+      out += markdownNode(child, imageMap, ctx);
+    }
+    return out;
+  }
+
   // 递归把 DOM 节点转为 Markdown。imageMap：图片/附件节点 -> 保存信息；citationContext：脚注引用的收集器
   function markdownNode(node, imageMap, citationContext = { byUrl: new Map(), entries: [] }) {
     // 文本节点原样返回；非元素节点返回空
@@ -65,16 +385,32 @@
     // 代码块：从 code 的 class 提取语言，输出围栏代码块
     if (tag === 'pre') {
       // ThreadKeep 新增：关闭“代码块”导出时，用一行说明代替整个代码块
+      const pendingLabel = citationContext.pendingCodeLang;   // 来自代码块头部的语言标签（见 markdownChildren）
+      citationContext.pendingCodeLang = undefined;
       if (citationContext.includeCode === false) return '\n\n（代码块已按设置省略）\n\n';
       const code = node.querySelector('code');
       const cls = code?.className || '';
+      // 语言来源（按可靠程度）：code 的 language-xxx 类 -> 头部标签 -> pre 内部自带的头部标签
+      let lang = (cls.match(/language-([\w+-]+)/) || [])[1] || normalizeCodeLang(pendingLabel);
+      if (!lang) {
+        const inner = Array.from(node.querySelectorAll('div')).map(codeHeaderLabel).find(label => label !== null);
+        lang = normalizeCodeLang(inner);
+      }
       // ThreadKeep 新增：关闭“保留代码语言标记”时不写语言名
-      const lang = citationContext.codeLang === false ? '' : ((cls.match(/language-([\w+-]+)/) || [])[1] || '');
-      return `\n\n\`\`\`${lang}\n${(code || node).textContent.replace(/\n+$/, '')}\n\`\`\`\n\n`;
+      if (citationContext.codeLang === false) lang = '';
+      return fencedBlock((code || node).textContent, lang);
     }
     // 行内代码：围栏长度取内容中最长反引号序列 +1，必要时加空格，避免内容里的反引号破坏格式
     if (tag === 'code') {
       const value = node.textContent || '';
+      // ThreadKeep 新增：没有 <pre> 包着的代码块（如“纯文本”块）——跨行内容，或前面有头部标签——输出成围栏代码块，而不是跨行的行内代码
+      if (/\n/.test(value.replace(/\n+$/, '')) || citationContext.pendingCodeLang !== undefined) {
+        const label = citationContext.pendingCodeLang;
+        citationContext.pendingCodeLang = undefined;
+        if (citationContext.includeCode === false) return '\n\n（代码块已按设置省略）\n\n';
+        const lang = citationContext.codeLang === false ? '' : ((String(node.className || '').match(/language-([\w+-]+)/) || [])[1] || normalizeCodeLang(label));
+        return fencedBlock(value, lang);
+      }
       const runs = value.match(/`+/g) || [];
       const fence = '`'.repeat(Math.max(0, ...runs.map(x => x.length)) + 1);
       const pad = /^`|`$|^ | $/.test(value) ? ' ' : '';
@@ -86,14 +422,15 @@
     // 链接：依次判断是否为附件、引用角标，否则输出普通链接
     if (tag === 'a') {
       const label = Array.from(node.childNodes).map(n => markdownNode(n, imageMap, citationContext)).join('').trim();
-      const href = node.getAttribute('href');
+      const href = cleanHref(node.getAttribute('href') || '') || node.getAttribute('href');
       // 已下载的附件 -> 指向包内路径（或失败时的原链接）
       const attachmentInfo = imageMap.get(node);
       if (attachmentInfo?.attachmentPath) return `\n[附件：${attachmentInfo.name}](${attachmentInfo.attachmentPath})\n`;
       if (attachmentInfo?.attachmentFallback) return `\n[附件：${attachmentInfo.name}](${attachmentInfo.attachmentFallback})\n`;
       // 未下载但有附件特征（download 属性或文件卡片）-> 输出附件链接
       const attachmentSignal = node.hasAttribute('download') || node.matches('[data-testid*=\"file\" i], [data-testid*=\"attachment\" i], [aria-label*=\"attachment\" i]') || !!node.closest('[data-testid*=\"file\" i], [data-testid*=\"attachment\" i]');
-      if (attachmentSignal && href) return `\n[附件：${label || node.getAttribute('download') || '打开附件'}](${href})\n`;
+      // ThreadKeep 修改：外部网站的链接（如来源徽标、以 .html / .pdf / .h 结尾的网页）不是附件，只有 blob: 或 OpenAI 自家域名才算
+      if (attachmentSignal && href && (node.hasAttribute('download') || isOwnAssetUrl(href))) return `📎 ${label || node.getAttribute('download') || '附件'}`;   // ThreadKeep：附件不导出，只保留名称
       if (!href || !label) return label;
       // 判断是否为引用来源角标：特定属性/类名、纯数字标记或位于 <sup> 内
       const citationMarker = node.matches('[data-citation-id], [data-testid*="citation"], [class*="citation"], [aria-label*="source" i], [aria-label*="来源"]') ||
@@ -117,7 +454,8 @@
     }
     // 分隔线 / 标题（h1-h6）
     if (tag === 'hr') return '\n\n---\n\n';
-    if (/^h[1-6]$/.test(tag)) return `\n\n${'#'.repeat(Number(tag[1]))} ${Array.from(node.childNodes).map(n => markdownNode(n, imageMap, citationContext)).join('').trim()}\n\n`;
+    // ThreadKeep 修改：标题文字外层的 ** 是多余的（标题本身已是粗体），去掉后再输出；级别在 content.js 里统一降级
+    if (/^h[1-6]$/.test(tag)) return `\n\n${'#'.repeat(Number(tag[1]))} ${markdownChildren(node, imageMap, citationContext).replace(/\s+/g, ' ').trim().replace(/^\*\*(.+)\*\*$/, '$1')}\n\n`;
     // 引用块：若首行以“注意/提示/结论”等开头，转成 Obsidian Callout（warning / tip / success）；否则输出普通引用
     if (tag === 'blockquote') {
       const quote = Array.from(node.childNodes).map(n => markdownNode(n, imageMap, citationContext)).join('').trim();
@@ -136,7 +474,7 @@
     // 有序 / 无序列表：子项内容缩进两格以保持层级
     if (tag === 'ul' || tag === 'ol') {
       const items = Array.from(node.children).filter(x => x.tagName.toLowerCase() === 'li');
-      return '\n' + items.map((li, i) => (tag === 'ol' ? `${i + 1}. ` : '- ') + Array.from(li.childNodes).map(n => markdownNode(n, imageMap, citationContext)).join('').trim().replace(/\n/g, '\n  ')).join('\n') + '\n';
+      return '\n' + items.map((li, i) => (tag === 'ol' ? `${i + 1}. ` : '- ') + markdownChildren(li, imageMap, citationContext).trim().replace(/\n{3,}/g, '\n\n').replace(/\n(?!\n)/g, '\n  ')).join('\n') + '\n';
     }
     // 表格：按最大列数补齐，第一行作为表头
     if (tag === 'table') {
@@ -146,8 +484,21 @@
       const normalized = rows.map(r => Array.from({length: width}, (_, i) => r[i] || ''));
       return '\n\n| ' + normalized[0].join(' | ') + ' |\n| ' + normalized[0].map(() => '---').join(' | ') + ' |\n' + normalized.slice(1).map(r => '| ' + r.join(' | ') + ' |').join('\n') + '\n\n';
     }
+    // ThreadKeep 3.2：徽标 -> 行内；带边框的组件化卡片 -> 引用块（已经在卡片里面时只输出行，不再嵌套引用）
+    if (isBadge(node)) return inlineBadge(node);
+    // 卡片之外的横排行（如列表项里的“标题 + 徽标”）：合并成一行，而不是拆成两个段落
+    if (dcomp(node) === 'row' && !isDilCard(node)) { const line = (dilLines(node, imageMap, citationContext) || []).filter(Boolean).join(' '); return line ? `\n\n${line}\n\n` : ''; }
+    if (isDilCard(node)) {
+      if (citationContext.dilDepth > 0) {
+        const lines = (dilLines(node, imageMap, citationContext, true) || []).filter((l, i, a) => !(l === '' && (i === 0 || a[i - 1] === '')));
+        return lines.length ? '\n' + lines.join('  \n') + '\n' : '';
+      }
+      return renderDilCard(node, imageMap, citationContext);
+    }
+    // ThreadKeep 新增：纯 div 搭成的卡片图示（流程图、位序列、测验卡片等）整体转成紧凑的引用块，避免每个格子变成单独的段落
+    if (isWidget(node)) return renderWidget(node, imageMap, citationContext);
     // 其余元素：递归处理子节点；块级元素前后补空行
-    const children = Array.from(node.childNodes).map(n => markdownNode(n, imageMap, citationContext)).join('');
+    const children = markdownChildren(node, imageMap, citationContext);
     if (/^(p|div|section|article|h[1-6])$/.test(tag)) return '\n\n' + children.trim() + '\n\n';
     return children;
   }
@@ -158,11 +509,67 @@
       .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
-  // 用户提问 -> 红色一级标题（保持 Markdown # 语法，文本包裹红色 span，换行转 <br>）
+  // ThreadKeep 修改：用户提问 -> 红色一级标题。标题只取“第一行”并限制在 60 个字符内，
+  // 否则一大段粘贴内容会整段变成标题，把大纲撑爆；较长 / 多行的提问，完整正文由 content.js 放在标题下面（见 isLongQuestion）
+  const QUESTION_HEADING_MAX = 60;
+  function questionText(message) {
+    // 优先用采集时在页面上实时取到的文字（liveText）：脱离页面的克隆节点取 innerText 会丢掉 <br> / 块级元素产生的换行
+    return String(message.liveText || message.text || message.body?.innerText || message.body?.textContent || '').replace(/\r\n?/g, '\n').trim();
+  }
+  // 提问是否“较长”（多行，或超过 80 个字符）：这类提问标题只是摘要，正文需要另外输出
+  function isLongQuestion(message) {
+    const text = questionText(message);
+    return /\n/.test(text) || Array.from(text).length > 80;
+  }
   function userQuestionHeading(message) {
-    const question = String(message.text || message.body?.innerText || message.body?.textContent || '').trim();
-    const safeQuestion = escapeHtmlText(question || '（空白提问）').replace(/\r\n?/g, '\n').replace(/\n/g, '<br>');
-    return `# <span style="color: red;">${safeQuestion}</span>`;
+    const text = questionText(message);
+    const firstLine = (text.split('\n').find(line => line.trim()) || '').trim();
+    const chars = Array.from(firstLine);
+    const clipped = chars.length > QUESTION_HEADING_MAX || /\n/.test(text) ? chars.slice(0, QUESTION_HEADING_MAX).join('').trim() + '…' : firstLine;
+    return `# <span style="color: red;">${escapeHtmlText(clipped || '（空白提问）')}</span>`;
+  }
+
+  // ThreadKeep 新增：整理 Markdown（只处理围栏代码块之外的内容）——
+  // 合并相邻加粗（**A****B** -> **AB**，常见于 CAN_H 这类被拆开的词）、清掉只含空白的行、连续空行最多保留一个
+  function tidyMarkdown(md) {
+    const out = [];
+    let fence = null, blank = 0;
+    for (const raw of String(md).split('\n')) {
+      const m = /^\s{0,3}(`{3,}|~{3,})/.exec(raw);
+      if (fence) {
+        out.push(raw);
+        if (m && m[1][0] === fence[0] && m[1].length >= fence.length && /^\s*(`{3,}|~{3,})\s*$/.test(raw)) fence = null;
+        continue;
+      }
+      if (m) { fence = m[1]; blank = 0; out.push(raw); continue; }
+      if (!raw.trim()) { if (++blank <= 1) out.push(''); continue; }
+      blank = 0;
+      // 行内代码保持原样，其余部分合并相邻加粗
+      out.push(raw.split(/(`[^`]*`)/).map((part, i) => i % 2 ? part : part.replace(/\*\*\*\*/g, '')).join(''));
+    }
+    return out.join('\n').trim();
+  }
+
+  // ThreadKeep 新增：降级回复里的标题。回复在文档里位于「## 助手」之下，所以回复中最高的标题级别统一对应 base（默认 3，即 ###），
+  // 其余级别按相对关系顺延，最深到 ######；同时去掉标题文字外层多余的 **。这样大纲里不会出现和提问同级甚至更高的标题
+  function demoteHeadings(md, base = 3) {
+    const lines = String(md).split('\n');
+    const found = [];
+    let fence = null;
+    lines.forEach((line, index) => {
+      const f = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+      if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length && /^\s*(`{3,}|~{3,})\s*$/.test(line)) fence = null; return; }
+      if (f) { fence = f[1]; return; }
+      const h = /^(#{1,6})\s+(.*)$/.exec(line);
+      if (h) found.push({ index, level: h[1].length, text: h[2] });
+    });
+    if (!found.length) return md;
+    const top = Math.min(...found.map(h => h.level));
+    for (const h of found) {
+      const level = Math.min(6, base + (h.level - top));
+      lines[h.index] = `${'#'.repeat(level)} ${h.text.replace(/^\*\*(.+)\*\*$/, '$1')}`;
+    }
+    return lines.join('\n');
   }
 
   // 提问文字已移入标题时，把图片 / 附件 / 音视频 / 嵌入内容单独提取，保留在消息原位置
@@ -184,7 +591,7 @@
     // Keep this deliberately rule-based and cheap. We classify only the two
     // existing output styles: question (default) and operational feedback.
     // No whole-page scan, AI call, score system, or previous-turn dependency.
-    const text = String(message.text || message.body?.innerText || message.body?.textContent || '').trim();
+    const text = String(message.liveText || message.text || message.body?.innerText || message.body?.textContent || '').trim();   // ThreadKeep：优先用页面实时文字，保留换行结构
     const body = message.body;
     // 收集消息中的预格式化块文本，与正文合并后一起分析
     const preBlocks = Array.from(body?.querySelectorAll?.('pre') || [])
@@ -274,7 +681,7 @@
   }
 
     // 对外暴露的方法
-    return { escapeCell, markdownNode, escapeHtmlText, userQuestionHeading, extractMessageMedia, classifyUserMessage, wrapUserCallout };
+    return { escapeCell, markdownNode, markdownChildren, escapeHtmlText, userQuestionHeading, isLongQuestion, tidyMarkdown, demoteHeadings, extractMessageMedia, classifyUserMessage, wrapUserCallout };
   }
   globalThis.__MAIE_CREATE_MARKDOWN__ = createMarkdownTools;
 })();

@@ -11,7 +11,7 @@
     host === 'chat.deepseek.com' ? 'deepseek' : host === 'claude.ai' ? 'claude' : null;
   if (!platform || window.__threadKeepInstalled) return;
   window.__threadKeepInstalled = true;
-  const VERSION = '3.0.2';
+  const VERSION = '3.2.0';
 
   // 各平台的显示名、助手标题名、标题回退值
   const platformInfo = {
@@ -26,7 +26,7 @@
   const { roleOf, findBody, collectPlatformMessages, findPlatformScrollContainer,
     collectPlatformMessagesAcrossHistory, collectMessages, findTimelineScroller,
     collectMessagesAcrossHistory } = globalThis.__MAIE_CREATE_COLLECTOR__(platform, isVisibleImage);
-  const { escapeCell, markdownNode, escapeHtmlText, userQuestionHeading,
+  const { escapeCell, markdownNode, markdownChildren, escapeHtmlText, userQuestionHeading, isLongQuestion, tidyMarkdown, demoteHeadings,
     extractMessageMedia, classifyUserMessage, wrapUserCallout } = globalThis.__MAIE_CREATE_MARKDOWN__(platform);
   const { cleanName, getConversationTitle, downloadTextFile, crc32, zipStore, zipStoreAsync } = globalThis.__MAIE_CREATE_EXPORTER__(platformInfo, platform);
 
@@ -69,6 +69,16 @@
     const date = new Date();
     const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
     return cleanName(template.replace(/\{title\}/gi, title).replace(/\{date\}/gi, day).replace(/\{platform\}/gi, platformInfo.name)) || cleanName(title);
+  }
+  // ThreadKeep 3.2：图片文件名里的“可读标题”——优先取 alt，其次是覆盖在图片上的按钮 aria-label（“Open 页面标题”）。
+  // 只保留字母、数字、汉字、下划线和连字符（空格和括号会破坏 Markdown 图片链接），最多 40 个字符；没有有意义的标题则返回空串
+  function imageSlug(img) {
+    const overlay = img.closest('[data-d-component="image"]');
+    const labelled = overlay && overlay.querySelector('button[aria-label]');
+    const raw = img.getAttribute('alt') || (labelled && labelled.getAttribute('aria-label') || '').replace(/^Open\s+/i, '');
+    const slug = Array.from(String(raw || '').replace(/&[a-z]+;/gi, ' ').replace(/[^\p{L}\p{N}]+/gu, '-')).slice(0, 40).join('').replace(/^-+|-+$/g, '');
+    if (slug.length < 2 || /^(image|img|photo|picture|uploaded-image|generated-image|图片|图像|已上传图片|已生成图片)$/i.test(slug)) return '';
+    return '-' + slug;
   }
   // 触发浏览器下载一个 Blob
   function downloadBlob(blob, filename) {
@@ -211,7 +221,7 @@
 
       // 本次要处理的资源（仅 ChatGPT 支持）。Markdown 格式下只保留原链接，不下载
       const wantImages = platform === 'chatgpt' && settings.includeImages;
-      const wantAttachments = platform === 'chatgpt' && settings.includeAttachments;
+      const wantAttachments = false;   // ThreadKeep 3.2：只导出图片，其他附件不放进 Obsidian（附件在正文里只保留一行名称）
       const downloadAssets = settings.outputFormat !== 'md';
       if (settings.checkResources && (wantImages || wantAttachments)) {
         let attachmentTotal = 0;
@@ -263,7 +273,7 @@
             // 按类型决定文件名前缀，目录来自设置
             const prefix = folder === 'user-uploaded' ? 'user' : folder === 'assistant-generated' ? 'generated' : 'reference';
             const categoryNo = imageCounters[category.type];
-            const path = `${assetDir}/${prefix}-${String(categoryNo).padStart(3, '0')}.${extensionFor(decoded.mime)}`;
+            const path = `${assetDir}/${prefix}-${String(categoryNo).padStart(3, '0')}${imageSlug(img)}.${extensionFor(decoded.mime)}`;   // ThreadKeep 3.2：序号 + alt 标题，便于在 Obsidian 里辨认
             const info = { path, fallback: src, label: category.label };
             files.push({ name: path, data: decoded.bytes });
             hasAssetContent = true;
@@ -335,11 +345,11 @@
         if (mi % 20 === 0) { ui.setDetail(`正在转换 ${mi + 1}/${messages.length} 条消息…`); await sleep(0); }   // 偶尔让出线程，保证界面可响应取消
         const m = messages[mi], imageMap = imageMaps[mi];
         // 把消息 DOM 转成 Markdown
-        let md = Array.from(m.body.childNodes).map(n => markdownNode(n, imageMap, citationContext)).join('');
+        let md = markdownChildren(m.body, imageMap, citationContext);   // ThreadKeep：按子节点转换，并识别代码块头部（语言标签）
         // 关闭图片导出时，去掉图片引用并替换为说明文字
         if (platform === 'chatgpt' && !wantImages) md = md.replace(/<!-- 图片类型：[\s\S]*?-->\s*/g, '').replace(/!\[[^\]]*\]\([^)]*\)/g, '（图片已按设置跳过）');
         // 压缩多余空行；若转换结果为空，则回退为纯文本
-        md = md.replace(/\n{3,}/g, '\n\n').trim();
+        md = tidyMarkdown(md);   // ThreadKeep：合并相邻加粗、清理空白行、压缩空行（围栏代码块内部不动）
         if (!md && m.text) md = m.text;
         // 用户消息：反馈 -> “## 用户反馈”（可套 Callout）；提问 -> 红色一级标题，并附上图片/附件
         if (m.role === 'user') {
@@ -349,7 +359,8 @@
           } else if (settings.questionHeading === false) {
             mdParts.push(md);   // 不用标题时正文已包含图片/附件，无需再单独附加
           } else {
-            mdParts.push([userQuestionHeading(m), extractMessageMedia(m.body, imageMap, citationContext)].filter(Boolean).join('\n\n'));
+            // ThreadKeep 修改：标题只放第一行摘要；较长 / 多行的提问把完整正文（已转换好的 Markdown）放在标题下面
+            mdParts.push([userQuestionHeading(m), isLongQuestion(m) ? md : extractMessageMedia(m.body, imageMap, citationContext)].filter(Boolean).join('\n\n'));
           }
         } else {
           // 助手消息：去掉站点注入的“ChatGPT 说：”等说话人前缀，统一输出为“## 平台名”标题
@@ -357,7 +368,10 @@
           md = md.trimStart();
           let previous;
           do { previous = md; md = md.replace(speakerPrefix, '').trimStart(); } while (md !== previous);
-          mdParts.push(`## ${platformInfo.assistant}\n\n${md || '（此消息没有可提取的文本内容）'}`);
+          // ThreadKeep 新增：降级回复里的标题（### 起），回复里的 # / ## 不再和提问、「## 助手」同级
+          if (settings.demoteHeadings !== false) md = demoteHeadings(md, 2);   // 没有「## ChatGPT」后，回复里最高的标题对应 ##   // 默认开启；旧版 settings.js 没有这个键时也照常生效
+          // ThreadKeep 3.2：不再输出「## ChatGPT」标题（大纲里每轮都重复一条），回复紧跟在提问标题后面
+          mdParts.push(md || '（此消息没有可提取的文本内容）');
         }
       }
       checkCancelled();

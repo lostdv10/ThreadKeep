@@ -29,7 +29,7 @@
     includeUser: true,            // 用户消息
     includeAssistant: true,       // AI 回复
     includeImages: true,          // 图片（仅 ChatGPT）
-    includeAttachments: true,     // 普通附件（仅 ChatGPT）
+    includeAttachments: false,    // 普通附件：3.2 起不再导出（只导出图片），该项保留仅为兼容旧设置
     includeCode: true,            // 代码块
     includeCitations: true,       // 来源引用
     includeMetadata: true,        // 对话元信息头
@@ -40,6 +40,7 @@
     latexSource: true,            // 保留 LaTeX 源码
     codeLanguage: true,           // 保留代码语言标记
     citationFootnotes: true,      // 引用使用脚注形式（关闭则为行内链接）
+    demoteHeadings: true,         // 降级回复里的标题（统一放在「## 助手」之下，避免大纲混乱）
     questionHeading: true,        // 用户提问使用红色一级标题
     feedbackCallout: true         // 用户反馈使用 Callout
   });
