@@ -371,7 +371,7 @@
           // ThreadKeep 新增：降级回复里的标题（### 起），回复里的 # / ## 不再和提问、「## 助手」同级
           if (settings.demoteHeadings !== false) md = demoteHeadings(md, 2);   // 没有「## ChatGPT」后，回复里最高的标题对应 ##   // 默认开启；旧版 settings.js 没有这个键时也照常生效
           // ThreadKeep 3.2：不再输出「## ChatGPT」标题（大纲里每轮都重复一条），回复紧跟在提问标题后面
-          mdParts.push(md || '（此消息没有可提取的文本内容）');
+          mdParts.push(md || '> [!warning] 采集为空\n> 导出时这条消息没有渲染出正文。可重新导出；若反复出现，请附诊断报告。');
         }
       }
       checkCancelled();
@@ -389,6 +389,7 @@
         `> 导出消息：${messages.length} 条`,
         ...(platform === 'chatgpt' ? [`> 图片分类：用户上传 ${imageCounters['user-uploaded']} 张 / 助手生成 ${imageCounters['assistant-generated']} 张 / 引用或嵌入 ${imageCounters.referenced} 张`] : []),
         ...(history.scanned ? [`> 历史扫描：${history.scanned} 轮；${history.complete ? '已遍历到页面底部' : '未能确认遍历到页面底部'}`] : []),
+        ...(history.repaired ? [`> 补采：恢复 ${history.repaired} 条首次滚动时尚未渲染的消息`] : []),        
         // ThreadKeep 新增：滚到底后页面内容超时仍在变化（如 AI 仍在生成回复），提示最新消息可能不完整
         ...(history.bottomSettled === false ? ['> 注意：滚动到底部后页面内容仍在变化（可能仍在生成回复），最后几条消息可能不完整。'] : []),
         ...(history.orderConflicts ? [`> 顺序约束冲突：${history.orderConflicts} 条消息采用位置回退排序，请核对该部分`] : []),

@@ -321,54 +321,56 @@
     let reachedTop = false;
     let topStable = 0;
     let bottomSettled = false;   // ThreadKeep 新增：底部内容是否已确认加载稳定
+    let repaired = 0;   // 修复【问题 3】：补采成功的条数
 
     // 抓取当前视口：克隆消息节点、固化图片真实地址/尺寸（因为克隆后脱离页面），并生成稳定键，同时记录相邻顺序
+    // ThreadKeep 修复【问题 3】：把「克隆 + 取唯一键」抽出来，补采时能复用同一套键
+    const describe = (message, occurrences, scrollerRect) => {
+      const clone = message.body.cloneNode(true);
+      const originals = Array.from(message.body.querySelectorAll('img'));
+      const clones = Array.from(clone.querySelectorAll('img'));
+      clones.forEach((img, index) => {
+        const original = originals[index];
+        const src = original?.currentSrc || original?.getAttribute('src') || img.getAttribute('src');
+        if (src) img.setAttribute('src', src);
+        if (original) {
+          const rect = original.getBoundingClientRect();
+          if (rect.width > 0) img.setAttribute('width', String(Math.round(rect.width)));
+          if (rect.height > 0) img.setAttribute('height', String(Math.round(rect.height)));
+        }
+        img.removeAttribute('srcset'); img.removeAttribute('sizes');
+      });
+      const text = (clone.innerText || clone.textContent || '').trim();
+      const imageKeys = clones.map(x => x.getAttribute('src') || '').join('|');
+      const rect = message.body.getBoundingClientRect();
+      const bottomOrder = scroller.scrollHeight - (scroller.scrollTop + rect.top - scrollerRect.top);
+      const identityNode = message.body.closest('[data-message-id], [data-testid^="conversation-turn-"], [data-content-search-unit-key]');
+      const identity = identityNode?.getAttribute('data-message-id') || identityNode?.getAttribute('data-content-search-unit-key') || identityNode?.getAttribute('data-testid') || '';
+      let key;
+      if (identity) key = `${message.role}\u0000${identity}`;
+      else {
+        const fingerprint = `${message.role}\u0000${text}\u0000${imageKeys}`;
+        const occurrence = occurrences.get(fingerprint) || 0;
+        occurrences.set(fingerprint, occurrence + 1);
+        key = `${fingerprint}\u0000${Math.round(bottomOrder / 16)}\u0000${occurrence}`;
+      }
+      // top：这条消息被抓到时滚动条的位置，补采时要回到这里
+      return { key, clone, text, bottomOrder, role: message.role, liveText: message.text, top: scroller.scrollTop };
+    };
     const capture = () => {
       const windowKeys = [];
-      const fallbackOccurrences = new Map();
+      const occurrences = new Map();
       const scrollerRect = scroller.getBoundingClientRect();
       for (const message of collectMessages()) {
-        const clone = message.body.cloneNode(true);
-        const originalImages = Array.from(message.body.querySelectorAll('img'));
-        const clonedImages = Array.from(clone.querySelectorAll('img'));
-        clonedImages.forEach((img, index) => {
-          const original = originalImages[index];
-          const src = original?.currentSrc || original?.getAttribute('src') || img.getAttribute('src');
-          if (src) img.setAttribute('src', src);
-          if (original) {
-            const rect = original.getBoundingClientRect();
-            if (rect.width > 0) img.setAttribute('width', String(Math.round(rect.width)));
-            if (rect.height > 0) img.setAttribute('height', String(Math.round(rect.height)));
-          }
-          img.removeAttribute('srcset');
-          img.removeAttribute('sizes');
+        const info = describe(message, occurrences, scrollerRect);
+        const { key } = info;
+        if (!snapshots.has(key)) snapshots.set(key, {
+          role: info.role, body: info.clone, text: info.text, liveText: info.liveText,
+          bottomOrder: info.bottomOrder, top: info.top, firstSeen: snapshots.size
         });
-        const text = (clone.innerText || clone.textContent || '').trim();
-        const imageKeys = clonedImages.map(x => x.getAttribute('src') || '').join('|');
-        const rect = message.body.getBoundingClientRect();
-        // Distance from the bottom is stable when older history is prepended
-        // and the browser adjusts scrollTop to preserve the visible anchor.
-        // 离底部的距离：在上方补载历史、滚动位置被浏览器调整时依旧稳定，用作排序的辅助依据
-        const bottomOrder = scroller.scrollHeight - (scroller.scrollTop + rect.top - scrollerRect.top);
-        // 优先使用页面自带的消息 ID 作为唯一标识
-        const identityNode = message.body.closest('[data-message-id], [data-testid^="conversation-turn-"], [data-content-search-unit-key]');
-        const identity = identityNode?.getAttribute('data-message-id') || identityNode?.getAttribute('data-content-search-unit-key') || identityNode?.getAttribute('data-testid') || '';
-        let key;
-        if (identity) {
-          key = `${message.role}\u0000${identity}`;
-        } else {
-          const fingerprint = `${message.role}\u0000${text}\u0000${imageKeys}`;
-          const occurrence = fallbackOccurrences.get(fingerprint) || 0;
-          fallbackOccurrences.set(fingerprint, occurrence + 1);
-          key = `${fingerprint}\u0000${Math.round(bottomOrder / 16)}\u0000${occurrence}`;
-        }
-        if (!snapshots.has(key)) snapshots.set(key, { role: message.role, body: clone, text, liveText: message.text, bottomOrder, firstSeen: snapshots.size });
         if (!edges.has(key)) edges.set(key, new Set());
         windowKeys.push(key);
       }
-      // 每个视口是对话的一个有序切片；相邻切片之间重叠，把相邻对合并就能得到完整的时间顺序
-      // Each rendered viewport is an ordered slice of the conversation.
-      // Adjacent constraints from overlapping slices merge into one chronology.
       for (let i = 1; i < windowKeys.length; i++) {
         const before = windowKeys[i - 1], after = windowKeys[i];
         if (before !== after) {
@@ -421,6 +423,26 @@
         if (stagnant >= 3) break;
         previousTop = now;
       }
+      // ThreadKeep 修复【问题 3】：补采轮。向上扫时新进视口的消息常常只有骨架，
+      // 回到它第一次出现的位置等它真正渲染出文字，最多约 2 秒；仍为空的才保留占位提示。
+      for (const [key, snap] of Array.from(snapshots.entries())) {
+        if ((snap.text || '').trim() || typeof snap.top !== 'number') continue;
+        scroller.scrollTop = snap.top;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          await waitForTimeline(attempt ? 250 : 150);
+          const occurrences = new Map();
+          const scrollerRect = scroller.getBoundingClientRect();
+          let filled = null;
+          for (const message of collectMessages()) {
+            const info = describe(message, occurrences, scrollerRect);
+            if (info.key === key && (info.text || '').trim()) { filled = info; break; }
+          }
+          if (!filled) continue;
+          snapshots.set(key, { ...snap, body: filled.clone, text: filled.text, liveText: filled.liveText, repaired: true });
+          repaired++;
+          break;
+        }
+      }
     } finally {
       // 恢复原滚动位置和滚动行为
       scroller.scrollTop = originalTop;
@@ -470,7 +492,7 @@
       const { role, body, text, liveText } = snapshots.get(key);
       return { role, body, text, liveText };
     });
-    return { messages, scanned, complete: reachedTop && scanned < maxPasses, orderConflicts, bottomSettled };
+    return { messages, scanned, complete: reachedTop && scanned < maxPasses, orderConflicts, bottomSettled, repaired };
   }
 
     // 对外暴露的方法

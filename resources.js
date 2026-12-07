@@ -47,12 +47,18 @@
   }
 
   // 把 base64 data URL 解析为 {mime, bytes(Uint8Array)}；格式不对则抛错
+  // ThreadKeep 修复【问题 6】：原来只认 base64，内联 SVG 那种百分号编码的 data: URL 会报「无效图片数据」
   function dataUrlBytes(dataUrl) {
-    const match = dataUrl.match(/^data:([^;,]+);base64,([\s\S]+)$/);
+    const match = /^data:([^;,]*)(;base64)?,([\s\S]*)$/.exec(String(dataUrl || ''));
     if (!match) throw new Error('无效图片数据');
-    const raw = atob(match[2]), bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    return { mime: match[1], bytes };
+    const mime = match[1] || 'application/octet-stream';
+    if (match[2]) {
+      const raw = atob(match[3].replace(/\s+/g, ''));
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      return { mime, bytes };
+    }
+    return { mime, bytes: new TextEncoder().encode(decodeURIComponent(match[3])) };
   }
   // 根据图片 MIME 返回文件扩展名，未知返回 'img'
   function extensionFor(mime) {

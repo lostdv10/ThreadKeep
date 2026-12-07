@@ -166,6 +166,21 @@
 
   // 徽标：来源徽标（带站点图标，如“Developer Help +1”）输出为 〔名称 +N · 域名〕——原始链接页面里没有，只能保留名称和域名；
   // 普通徽标（“串口通信”“校验通过”）输出为行内代码
+
+  // ThreadKeep 修复【问题 5、8】：保留页面徽章的颜色（data-color="danger" / "success" …）
+  const BADGE_COLORS = {
+    danger:  { fg: '#c0392b', bg: '#fdecec' },
+    success: { fg: '#1e8449', bg: '#e9f7ef' },
+    warning: { fg: '#9a6400', bg: '#fef5e7' },
+    info:    { fg: '#1f618d', bg: '#eaf2fa' },
+    default: { fg: '#57606a', bg: '#f0f2f5' }
+  };
+  function badgeHtml(label, color) {
+    const c = BADGE_COLORS[String(color || '').toLowerCase()] || BADGE_COLORS.default;
+    const safe = escapeHtmlText(label).replace(/\|/g, '｜');
+    return `<span style="background:${c.bg};color:${c.fg};border-radius:4px;padding:0 5px;white-space:nowrap">${safe}</span>`;
+  }
+
   function inlineBadge(node) {
     const favicon = node.querySelector('img');
     const texts = Array.from(node.querySelectorAll('[data-d-component="text"]')).map(t => t.textContent.trim()).filter(Boolean);
@@ -177,7 +192,8 @@
       return `〔${name}${texts.length > 1 ? ' ' + texts.slice(1).join('') : ''}${domain && domain !== name ? ' · ' + domain : ''}〕`;
     }
     const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
-    return text ? '`' + text.replace(/`/g, "'") + '`' : '';
+    const color = node.getAttribute('data-color') || node.querySelector('[data-color]')?.getAttribute('data-color') || '';
+    return text ? badgeHtml(text, color) : '';
   }
   // 箭头图标：按 svg 路径识别方向（↓ → ↕），认不出来则按所在容器方向（横排 →，竖排 ↓）
   function iconGlyph(el, row) {
@@ -202,7 +218,7 @@
       if (cell.arrow) { out += ` ${cell.arrow} `; return; }
       const text = texts[i];
       if (!text) return;
-      if (out && !(i > 0 && cells[i - 1].arrow)) out += (/^`[^`]+`$/.test(text) || /^!\[/.test(text) || /^!\[/.test(out)) ? ' ' : ' ｜ ';
+      if (out && !(i > 0 && cells[i - 1].arrow)) out += (/^`[^`]+`$|^<span/.test(text) || /^!\[/.test(text) || /^!\[/.test(out)) ? ' ' : ' ｜ ';
       out += text;
     });
     return out.trim();
@@ -292,7 +308,35 @@
     }
     return cells.flatMap(c => c.arrow ? [c.arrow] : c.lines);
   }
-  // 整张卡片 -> 引用块（同一段落内的行末加两个空格保持换行；表格、列表、代码块行不加）
+
+  // ThreadKeep 修复【问题 2 的 805】：把「名称 · 长度」排成一行的卡片（SOF · 1 bit ｜ ID · 11 bit …）
+  // 改成两列表格
+  const PAIR_SPLIT = /^(.+?)\s*·\s*(.+)$/;
+  const LEN_VALUE = /^[0-9０-９.~～\-–+＋]+\s*(bit|Byte|字节|bps|kbps|Mbps|%)/i;
+  const NAME_OK = t => /^\*\*[^*]{1,24}\*\*$/.test(t) || /^[A-Za-z0-9_\-. ]{1,16}$/.test(t);
+  function tabulatePairRows(lines) {
+    const out = [], run = [];
+    const flush = () => {
+      if (!run.length) return;
+      const cells = run.flatMap(line => line.replace(/\s+$/, '').split(/\s*｜\s*/).map(s => s.trim()).filter(Boolean));
+      const pairs = cells.map(c => PAIR_SPLIT.exec(c));
+      // 格子太少、有格子不含「·」、或名称不像标识符（散文化内容）时原样保留，避免误伤别的卡片
+      if (cells.length < 3 || pairs.some(p => !p) || !pairs.every(p => NAME_OK(p[1].trim()))) { out.push(...run); run.length = 0; return; }
+      const values = pairs.map(p => p[2].trim());
+      const header = values.every(v => LEN_VALUE.test(v)) ? ['字段', '长度'] : ['名称', '说明'];
+      out.push(`| ${header[0]} | ${header[1]} |`, '| --- | --- |',
+        ...pairs.map(p => `| ${p[1].trim()} | ${p[2].trim()} |`));
+      run.length = 0;
+    };
+    for (const line of lines) {
+      if (line && line.includes('·') && !/^\s*(\||- |\d+\. |`{3,}|~{3,}|> |#)/.test(line) && !/^[↓↑→←↔↕]+$/.test(line.trim())) run.push(line);
+      else { flush(); out.push(line); }
+    }
+    flush();
+    return out;
+  }
+
+  // 整张卡片 -> 引用块；纯文本卡片固定输出居中 HTML（原页面这类卡片本身就是居中的）
   function renderDilCard(node, imageMap, ctx) {
     ctx.dilDepth = (ctx.dilDepth || 0) + 1;
     let lines;
@@ -301,11 +345,26 @@
     for (const line of lines) { if (line === '' && (!cleaned.length || cleaned[cleaned.length - 1] === '')) continue; cleaned.push(line); }
     while (cleaned.length && cleaned[cleaned.length - 1] === '') cleaned.pop();
     if (!cleaned.length) return '';
-    const plain = x => x !== undefined && x !== '' && !/^(\||- |\d+\. |`{3,}|~{3,}|#)/.test(x);
+    // 修复【问题 2 的 805】：先尝试把成对内容排成表格
+    const shaped = tabulatePairRows(cleaned);
+    const plain = x => x !== undefined && x !== '' && !/^(\||- |\d+\. |`{3,}|~{3,}|#|> )/.test(x);
+    // 修复【问题 1】：不含表格/列表/围栏/图片的纯文本卡片，一律居中，不设开关
+    const simple = shaped.every(l => l === '' || (plain(l) && !/!\[[^\]]*\]\(/.test(l)));
+    if (simple && shaped.some(l => l !== '')) {
+      const inline = l => escapeHtmlText(l).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+      return '\n\n<div align="center">\n\n' + shaped.filter(l => l !== '').map(inline).join('<br>\n') + '\n\n</div>\n\n';
+    }
+    // 修复【问题 2】：表格前必须有空的引用行，否则被上一段文字吞掉，Obsidian 里显示成 Markdown 源码
+    const isTableLine = x => /^\s*\|/.test(x);
+    const quoted = [];
     let inFence = false;
-    const quoted = cleaned.map((line, i) => {
-      if (/^\s*(`{3,}|~{3,})/.test(line)) inFence = !inFence;
-      return (line === '' ? '>' : '> ' + line) + (!inFence && plain(line) && plain(cleaned[i + 1]) ? '  ' : '');
+    shaped.forEach((line, i) => {
+      const isFence = /^\s*(`{3,}|~{3,})/.test(line);
+      if (!inFence && isTableLine(line) && quoted.length && quoted[quoted.length - 1] !== '>') quoted.push('>');
+      if (isFence) inFence = !inFence;
+      if (line === '') { if (quoted[quoted.length - 1] !== '>') quoted.push('>'); return; }
+      const hard = !inFence && plain(line) && plain(shaped[i + 1]);
+      quoted.push('> ' + line + (hard ? '  ' : ''));
     });
     return '\n\n' + quoted.join('\n') + '\n\n';
   }
@@ -363,7 +422,7 @@
       if (!info) return '';
       const target = info.path || `<${String(info.fallback).replace(/>/g, '%3E')}>`;
       const provenance = info.label ? `<!-- 图片类型：${info.label} -->\n` : '';
-      return `\n${provenance}![${(node.getAttribute('alt') || 'ChatGPT 图片').replace(/\]/g, '\\]')}](${target})\n`;
+            return `\n${provenance}![${cleanAlt(node.getAttribute('alt'))}](${target})\n`;
     }
     // 音视频：http(s) 地址输出链接；blob: 临时地址无法持久化，给出提示
     if (tag === 'audio' || tag === 'video') {
@@ -509,6 +568,14 @@
       .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  // ThreadKeep 修复【问题 6】：alt 里的换行会截断 ![](…) 语法，导致图片显示不出来
+  function cleanAlt(value) {
+    const text = String(value || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+      .replace(/\[/g, '(').replace(/\]/g, ')').replace(/\|/g, ' - ');
+    const chars = Array.from(text);
+    return chars.length ? (chars.length > 120 ? chars.slice(0, 120).join('').trim() + '…' : text) : '图片';
+  }
+
   // ThreadKeep 修改：用户提问 -> 红色一级标题。标题只取“第一行”并限制在 60 个字符内，
   // 否则一大段粘贴内容会整段变成标题，把大纲撑爆；较长 / 多行的提问，完整正文由 content.js 放在标题下面（见 isLongQuestion）
   const QUESTION_HEADING_MAX = 60;
@@ -521,12 +588,20 @@
     const text = questionText(message);
     return /\n/.test(text) || Array.from(text).length > 80;
   }
+  // ThreadKeep 修复【问题 4】：超长时才截断，并且在标点处断开；没超长就不加省略号
   function userQuestionHeading(message) {
-    const text = questionText(message);
-    const firstLine = (text.split('\n').find(line => line.trim()) || '').trim();
-    const chars = Array.from(firstLine);
-    const clipped = chars.length > QUESTION_HEADING_MAX || /\n/.test(text) ? chars.slice(0, QUESTION_HEADING_MAX).join('').trim() + '…' : firstLine;
-    return `# <span style="color: red;">${escapeHtmlText(clipped || '（空白提问）')}</span>`;
+    const text = questionText(message).replace(/[ \t]+/g, ' ');
+    const head = (text.split('\n').find(line => line.trim()) || '').trim();
+    const chars = Array.from(head);
+    let out = head;
+    if (chars.length > QUESTION_HEADING_MAX) {
+      const cut = chars.slice(0, QUESTION_HEADING_MAX).join('');
+      // 在标点或空格处断开，别把句子切成半个词
+      const m = /[。！？；：、，,.!?;:\s][^。！？；：、，,.!?;:\s]*$/.exec(cut);
+      out = (m && m.index >= QUESTION_HEADING_MAX * 0.6 ? cut.slice(0, m.index + 1) : cut)
+        .replace(/[，,、；;：:\s]+$/, '').trim() + '…';
+    }
+    return `# <span style="color: red;">${escapeHtmlText(out || '（空白提问）')}</span>`;
   }
 
   // ThreadKeep 新增：整理 Markdown（只处理围栏代码块之外的内容）——
