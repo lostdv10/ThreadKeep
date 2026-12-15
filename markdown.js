@@ -4,8 +4,40 @@
 (() => {
   'use strict';
   function createMarkdownTools(platform) {
-  // 表格单元格转义：转义竖线并把换行压成空格
-  const escapeCell = s => String(s).replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ').trim();
+  // 只处理原始纯文本。生成的 Markdown（例如行内代码、图片）保留自身语法。
+  function escapeInlineText(value) {
+    return String(value ?? '').replace(/[\r\n]+/g, ' ')
+      .replace(/[\\`*_[\]~$]/g, '\\$&')
+      .replace(/%%|==/g, token => '\\' + token)
+      .replace(/(^|\s)#(?=\S)/g, '$1\\#');
+  }
+
+  // 已格式化的卡片单元格只处理分列符，保留加粗和行内代码。
+  function escapeColumnSeparator(value) {
+    return value.replace(/(\\*)\|/g, (match, slashes) =>
+      slashes.length % 2 ? match : slashes + '\\|');
+  }
+
+  function escapeCell(value) {
+    const text = escapeInlineText(value).replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;').replace(/>/g, '&gt;').trim();
+    return escapeColumnSeparator(text);
+  }
+
+  // URL 只编码可能打断 Markdown 目标的字符，保留已有的 %xx、查询串和片段。
+  function linkTarget(value) {
+    return String(value).replace(/[\s()<>\\]/gu, char => {
+      if (char === '(') return '%28';
+      if (char === ')') return '%29';
+      return encodeURIComponent(char);
+    });
+  }
+
+  function citationFootnote(entry) {
+    const title = escapeInlineText(entry.title || `来源 ${entry.index}`);
+    return `[^${entry.index}]: [${title}](${linkTarget(entry.href)})`;
+  }
+
 
 
 
@@ -328,7 +360,7 @@
       const values = pairs.map(p => p[2].trim());
       const header = values.every(v => LEN_VALUE.test(v)) ? ['字段', '长度'] : ['名称', '说明'];
       out.push(`| ${header[0]} | ${header[1]} |`, '| --- | --- |',
-        ...pairs.map(p => `| ${p[1].trim()} | ${p[2].trim()} |`));
+        ...pairs.map(p => `| ${escapeColumnSeparator(p[1].trim())} | ${escapeColumnSeparator(p[2].trim())} |`));
       run.length = 0;
     };
     for (const line of lines) {
@@ -357,19 +389,110 @@
       const inline = l => escapeHtmlText(l).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
       return '\n\n<div align="center">\n\n' + shaped.filter(l => l !== '').map(inline).join('<br>\n') + '\n\n</div>\n\n';
     }
-    // 修复【问题 2】：表格前必须有空的引用行，否则被上一段文字吞掉，Obsidian 里显示成 Markdown 源码
-    const isTableLine = x => /^\s*\|/.test(x);
-    const quoted = [];
-    let inFence = false;
-    shaped.forEach((line, i) => {
-      const isFence = /^\s*(`{3,}|~{3,})/.test(line);
-      if (!inFence && isTableLine(line) && quoted.length && quoted[quoted.length - 1] !== '>') quoted.push('>');
-      if (isFence) inFence = !inFence;
-      if (line === '') { if (quoted[quoted.length - 1] !== '>') quoted.push('>'); return; }
-      const hard = !inFence && plain(line) && plain(shaped[i + 1]);
-      quoted.push('> ' + line + (hard ? '  ' : ''));
-    });
-    return '\n\n' + quoted.join('\n') + '\n\n';
+    // Obsidian 用 Callout 包住整张表，标题与表头之间保留一个空引用行。
+    const separator = /^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$/;
+    const output = [];
+    let fence = null;
+    for (let i = 0; i < shaped.length; i++) {
+      const line = shaped[i];
+      if (!fence && /^\s*\|/.test(line) && separator.test(shaped[i + 1])) {
+        const caption = shaped[0];
+        const singleIntro = i === 1 || (i === 2 && !shaped[1]);
+        const hasCaption = singleIntro && plain(caption) && !caption.includes('![');
+        const title = hasCaption ? caption : '表格';
+        const type = /模拟|示例|样例/.test(title) ? 'example' : 'info';
+        if (hasCaption) output.length = 0;
+        if (output.length) output.push('');
+        output.push(`> [!${type}] ${title}`, '>', '> ' + line.trimStart());
+        while (/^\s*\|/.test(shaped[i + 1])) {
+          i++;
+          output.push('> ' + shaped[i].trimStart());
+        }
+        if (i + 1 < shaped.length) output.push('');
+        continue;
+      }
+      const marker = FENCE_START.exec(line);
+      if (fence) {
+        if (closesFence(line, marker, fence)) fence = null;
+      } else if (marker) fence = marker[1];
+      if (!line) {
+        if (output.at(-1)) output.push('>');
+        continue;
+      }
+      const hard = !fence && plain(line) && plain(shaped[i + 1]);
+      output.push('> ' + line + (hard ? '  ' : ''));
+    }
+    return '\n\n' + output.join('\n') + '\n\n';
+  }
+
+  // ── 代码块、行内代码与引用链接 ──
+  function renderCodeBlock(node, citationContext) {
+    // ThreadKeep 新增：关闭“代码块”导出时，用一行说明代替整个代码块
+    const pendingLabel = citationContext.pendingCodeLang;   // 来自代码块头部的语言标签（见 markdownChildren）
+    citationContext.pendingCodeLang = undefined;
+    if (citationContext.includeCode === false) return '\n\n（代码块已按设置省略）\n\n';
+    const code = node.querySelector('code');
+    const cls = code?.className || '';
+    // 语言来源（按可靠程度）：code 的 language-xxx 类 -> 头部标签 -> pre 内部自带的头部标签
+    let lang = (cls.match(/language-([\w+-]+)/) || [])[1] || normalizeCodeLang(pendingLabel);
+    if (!lang) {
+      const inner = Array.from(node.querySelectorAll('div')).map(codeHeaderLabel).find(label => label !== null);
+      lang = normalizeCodeLang(inner);
+    }
+    // ThreadKeep 新增：关闭“保留代码语言标记”时不写语言名
+    if (citationContext.codeLang === false) lang = '';
+    return fencedBlock((code || node).textContent, lang);
+  }
+
+  function renderCode(node, citationContext) {
+    const value = node.textContent || '';
+    // 跨行内容或带语言标签的独立 code 元素也按代码块处理。
+    if (/\n/.test(value.replace(/\n+$/, '')) || citationContext.pendingCodeLang !== undefined) {
+      const label = citationContext.pendingCodeLang;
+      citationContext.pendingCodeLang = undefined;
+      if (citationContext.includeCode === false) return '\n\n（代码块已按设置省略）\n\n';
+      const lang = citationContext.codeLang === false ? '' : ((String(node.className || '').match(/language-([\w+-]+)/) || [])[1] || normalizeCodeLang(label));
+      return fencedBlock(value, lang);
+    }
+    const runs = value.match(/`+/g) || [];
+    const fence = '`'.repeat(Math.max(0, ...runs.map(x => x.length)) + 1);
+    const pad = /^`|`$|^ | $/.test(value) ? ' ' : '';
+    return fence + pad + value + pad + fence;
+  }
+
+  function renderLink(node, imageMap, citationContext) {
+    const label = Array.from(node.childNodes).map(n => markdownNode(n, imageMap, citationContext)).join('').trim();
+    const href = cleanHref(node.getAttribute('href') || '') || node.getAttribute('href');
+    // 已下载的附件 -> 指向包内路径（或失败时的原链接）
+    const attachmentInfo = imageMap.get(node);
+    if (attachmentInfo?.attachmentPath) return `\n[附件：${escapeInlineText(attachmentInfo.name)}](${linkTarget(attachmentInfo.attachmentPath)})\n`;
+    if (attachmentInfo?.attachmentFallback) return `\n[附件：${escapeInlineText(attachmentInfo.name)}](${linkTarget(attachmentInfo.attachmentFallback)})\n`;
+    // 未下载但有附件特征（download 属性或文件卡片）-> 输出附件链接
+    const attachmentSignal = node.hasAttribute('download') || node.matches('[data-testid*=\"file\" i], [data-testid*=\"attachment\" i], [aria-label*=\"attachment\" i]') || !!node.closest('[data-testid*=\"file\" i], [data-testid*=\"attachment\" i]');
+    // ThreadKeep 修改：外部网站的链接（如来源徽标、以 .html / .pdf / .h 结尾的网页）不是附件，只有 blob: 或 OpenAI 自家域名才算
+    if (attachmentSignal && href && (node.hasAttribute('download') || isOwnAssetUrl(href))) return `📎 ${label || node.getAttribute('download') || '附件'}`;   // ThreadKeep：附件不导出，只保留名称
+    if (!href || !label) return label;
+    // 判断是否为引用来源角标：特定属性/类名、纯数字标记或位于 <sup> 内
+    const citationMarker = node.matches('[data-citation-id], [data-testid*="citation"], [class*="citation"], [aria-label*="source" i], [aria-label*="来源"]') ||
+      !!node.closest('[data-citation-id], [data-testid*="citation"], [class*="citation"], [aria-label*="source" i], [aria-label*="来源"]') ||
+      /^\[?\d{1,3}\]?$/.test(label) || !!node.querySelector('sup') || !!node.closest('sup');
+    // ThreadKeep 新增：引用三种模式 —— footnote 脚注（默认）/ inline 行内链接 / none 完全省略角标
+    // （兼容旧字段：enabled === false 等价于 inline）
+    const citationMode = citationContext.mode || (citationContext.enabled === false ? 'inline' : 'footnote');
+    if (citationMarker && citationMode === 'none' && /^https?:\/\//i.test(href)) return '';
+    if (citationMarker && citationMode === 'footnote' && /^https?:\/\//i.test(href)) {
+      // 同一 URL 复用同一个脚注编号，新 URL 则登记并递增；正文输出为 [^n]
+      let index = citationContext.byUrl.get(href);
+      if (!index) {
+        index = citationContext.entries.length + 1;
+        citationContext.byUrl.set(href, index);
+        citationContext.entries.push({ index, href, title: (node.getAttribute('title') || node.getAttribute('aria-label') || node.closest('[data-citation-id], [data-testid*=\"citation\"], [class*=\"citation\"]')?.innerText || label).replace(/[\r\n]+/g, ' ').trim() });
+      }
+      return `[^${index}]`;
+    }
+    const plainLabel = Array.from(node.childNodes).every(child => child.nodeType === Node.TEXT_NODE);
+    const display = plainLabel ? escapeInlineText(label) : label;
+    return `[${display}](${linkTarget(href)})`;
   }
 
   // ── HTML 节点递归转换为 Markdown ──
@@ -424,7 +547,7 @@
     if (tag === 'img') {
       const info = imageMap.get(node);
       if (!info) return '';
-      const target = info.path || `<${String(info.fallback).replace(/>/g, '%3E')}>`;
+      const target = info.path ? linkTarget(info.path) : `<${linkTarget(info.fallback)}>`;
       const provenance = info.label ? `<!-- 图片类型：${info.label} -->\n` : '';
             return `\n${provenance}![${cleanAlt(node.getAttribute('alt'))}](${target})\n`;
     }
@@ -432,7 +555,7 @@
     if (tag === 'audio' || tag === 'video') {
       const source = node.currentSrc || node.getAttribute('src') || node.querySelector('source')?.getAttribute('src') || '';
       const label = tag === 'audio' ? '音频' : '视频';
-      if (source && /^https?:\/\//i.test(source)) return `\n[${label}内容](${source})\n`;
+      if (source && /^https?:\/\//i.test(source)) return `\n[${label}内容](${linkTarget(source)})\n`;
       if (source.startsWith('blob:') || node.querySelector('source[src^="blob:"]')) {
         return `\n（检测到${label}内容，但它使用页面临时媒体地址；当前版本未将其持久化，原页面关闭后可能无法播放。）\n`;
       }
@@ -442,79 +565,18 @@
     if (tag === 'iframe') {
       const source = node.getAttribute('src') || '';
       const label = node.getAttribute('title') || (/map/i.test(source) ? '地图' : '嵌入内容');
-      return source && /^https?:\/\//i.test(source) ? `\n[${label}](${source})\n` : `\n（检测到嵌入内容：${label}；未能提取稳定链接。）\n`;
+      return source && /^https?:\/\//i.test(source) ? `\n[${escapeInlineText(label)}](${linkTarget(source)})\n` : `\n（检测到嵌入内容：${label}；未能提取稳定链接。）\n`;
     }
     if (tag === 'br') return '\n';
     // 代码块：从 code 的 class 提取语言，输出围栏代码块
-    if (tag === 'pre') {
-      // ThreadKeep 新增：关闭“代码块”导出时，用一行说明代替整个代码块
-      const pendingLabel = citationContext.pendingCodeLang;   // 来自代码块头部的语言标签（见 markdownChildren）
-      citationContext.pendingCodeLang = undefined;
-      if (citationContext.includeCode === false) return '\n\n（代码块已按设置省略）\n\n';
-      const code = node.querySelector('code');
-      const cls = code?.className || '';
-      // 语言来源（按可靠程度）：code 的 language-xxx 类 -> 头部标签 -> pre 内部自带的头部标签
-      let lang = (cls.match(/language-([\w+-]+)/) || [])[1] || normalizeCodeLang(pendingLabel);
-      if (!lang) {
-        const inner = Array.from(node.querySelectorAll('div')).map(codeHeaderLabel).find(label => label !== null);
-        lang = normalizeCodeLang(inner);
-      }
-      // ThreadKeep 新增：关闭“保留代码语言标记”时不写语言名
-      if (citationContext.codeLang === false) lang = '';
-      return fencedBlock((code || node).textContent, lang);
-    }
+    if (tag === 'pre') return renderCodeBlock(node, citationContext);
     // 行内代码：围栏长度取内容中最长反引号序列 +1，必要时加空格，避免内容里的反引号破坏格式
-    if (tag === 'code') {
-      const value = node.textContent || '';
-      // ThreadKeep 新增：没有 <pre> 包着的代码块（如“纯文本”块）——跨行内容，或前面有头部标签——输出成围栏代码块，而不是跨行的行内代码
-      if (/\n/.test(value.replace(/\n+$/, '')) || citationContext.pendingCodeLang !== undefined) {
-        const label = citationContext.pendingCodeLang;
-        citationContext.pendingCodeLang = undefined;
-        if (citationContext.includeCode === false) return '\n\n（代码块已按设置省略）\n\n';
-        const lang = citationContext.codeLang === false ? '' : ((String(node.className || '').match(/language-([\w+-]+)/) || [])[1] || normalizeCodeLang(label));
-        return fencedBlock(value, lang);
-      }
-      const runs = value.match(/`+/g) || [];
-      const fence = '`'.repeat(Math.max(0, ...runs.map(x => x.length)) + 1);
-      const pad = /^`|`$|^ | $/.test(value) ? ' ' : '';
-      return fence + pad + value + pad + fence;
-    }
+    if (tag === 'code') return renderCode(node, citationContext);
     // 加粗 / 斜体
     if (tag === 'strong' || tag === 'b') return '**' + Array.from(node.childNodes).map(n => markdownNode(n, imageMap, citationContext)).join('') + '**';
     if (tag === 'em' || tag === 'i') return '*' + Array.from(node.childNodes).map(n => markdownNode(n, imageMap, citationContext)).join('') + '*';
     // 链接：依次判断是否为附件、引用角标，否则输出普通链接
-    if (tag === 'a') {
-      const label = Array.from(node.childNodes).map(n => markdownNode(n, imageMap, citationContext)).join('').trim();
-      const href = cleanHref(node.getAttribute('href') || '') || node.getAttribute('href');
-      // 已下载的附件 -> 指向包内路径（或失败时的原链接）
-      const attachmentInfo = imageMap.get(node);
-      if (attachmentInfo?.attachmentPath) return `\n[附件：${attachmentInfo.name}](${attachmentInfo.attachmentPath})\n`;
-      if (attachmentInfo?.attachmentFallback) return `\n[附件：${attachmentInfo.name}](${attachmentInfo.attachmentFallback})\n`;
-      // 未下载但有附件特征（download 属性或文件卡片）-> 输出附件链接
-      const attachmentSignal = node.hasAttribute('download') || node.matches('[data-testid*=\"file\" i], [data-testid*=\"attachment\" i], [aria-label*=\"attachment\" i]') || !!node.closest('[data-testid*=\"file\" i], [data-testid*=\"attachment\" i]');
-      // ThreadKeep 修改：外部网站的链接（如来源徽标、以 .html / .pdf / .h 结尾的网页）不是附件，只有 blob: 或 OpenAI 自家域名才算
-      if (attachmentSignal && href && (node.hasAttribute('download') || isOwnAssetUrl(href))) return `📎 ${label || node.getAttribute('download') || '附件'}`;   // ThreadKeep：附件不导出，只保留名称
-      if (!href || !label) return label;
-      // 判断是否为引用来源角标：特定属性/类名、纯数字标记或位于 <sup> 内
-      const citationMarker = node.matches('[data-citation-id], [data-testid*="citation"], [class*="citation"], [aria-label*="source" i], [aria-label*="来源"]') ||
-        !!node.closest('[data-citation-id], [data-testid*="citation"], [class*="citation"], [aria-label*="source" i], [aria-label*="来源"]') ||
-        /^\[?\d{1,3}\]?$/.test(label) || !!node.querySelector('sup') || !!node.closest('sup');
-      // ThreadKeep 新增：引用三种模式 —— footnote 脚注（默认）/ inline 行内链接 / none 完全省略角标
-      // （兼容旧字段：enabled === false 等价于 inline）
-      const citationMode = citationContext.mode || (citationContext.enabled === false ? 'inline' : 'footnote');
-      if (citationMarker && citationMode === 'none' && /^https?:\/\//i.test(href)) return '';
-      if (citationMarker && citationMode === 'footnote' && /^https?:\/\//i.test(href)) {
-        // 同一 URL 复用同一个脚注编号，新 URL 则登记并递增；正文输出为 [^n]
-        let index = citationContext.byUrl.get(href);
-        if (!index) {
-          index = citationContext.entries.length + 1;
-          citationContext.byUrl.set(href, index);
-          citationContext.entries.push({ index, href, title: (node.getAttribute('title') || node.getAttribute('aria-label') || node.closest('[data-citation-id], [data-testid*=\"citation\"], [class*=\"citation\"]')?.innerText || label).replace(/[\r\n]+/g, ' ').trim() });
-        }
-        return `[^${index}]`;
-      }
-      return `[${label}](${href})`;
-    }
+    if (tag === 'a') return renderLink(node, imageMap, citationContext);
     // 分隔线 / 标题（h1-h6）
     if (tag === 'hr') return '\n\n---\n\n';
     // ThreadKeep 修改：标题文字外层的 ** 是多余的（标题本身已是粗体），去掉后再输出；级别在 content.js 里统一降级
@@ -578,7 +640,8 @@
     const text = String(value || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
       .replace(/\[/g, '(').replace(/\]/g, ')').replace(/\|/g, ' - ');
     const chars = Array.from(text);
-    return chars.length ? (chars.length > 120 ? chars.slice(0, 120).join('').trim() + '…' : text) : '图片';
+    const shortAlt = chars.length > 120 ? chars.slice(0, 120).join('').trim() + '…' : text;
+    return escapeInlineText(shortAlt || '图片');
   }
 
   // ThreadKeep 修改：用户提问 -> 红色一级标题。标题只取“第一行”并限制在 60 个字符内，
@@ -588,10 +651,10 @@
     // 优先用采集时在页面上实时取到的文字（liveText）：脱离页面的克隆节点取 innerText 会丢掉 <br> / 块级元素产生的换行
     return String(message.liveText || message.text || message.body?.innerText || message.body?.textContent || '').replace(/\r\n?/g, '\n').trim();
   }
-  // 提问是否“较长”（多行，或超过 80 个字符）：这类提问标题只是摘要，正文需要另外输出
+  // 提问是否“较长”（多行，或超过标题长度上限）：这类提问标题只是摘要，正文需要另外输出
   function isLongQuestion(message) {
     const text = questionText(message);
-    return /\n/.test(text) || Array.from(text).length > 80;
+    return /\n/.test(text) || Array.from(text).length > QUESTION_HEADING_MAX;
   }
   // ThreadKeep 修复【问题 4】：超长时才截断，并且在标点处断开；没超长就不加省略号
   function userQuestionHeading(message) {
@@ -606,7 +669,7 @@
       out = (m && m.index >= QUESTION_HEADING_MAX * 0.6 ? cut.slice(0, m.index + 1) : cut)
         .replace(/[，,、；;：:\s]+$/, '').trim() + '…';
     }
-    return `# <span style="color: red;">${escapeHtmlText(out || '（空白提问）')}</span>`;
+    return `# <span style="color: red;">${escapeHtmlText(escapeInlineText(out) || '（空白提问）')}</span>`;
   }
 
   // ── Markdown 空白、行首标记与标题层级 ──
@@ -770,7 +833,7 @@
   }
 
     // 对外暴露的方法
-    return { escapeCell, markdownNode, markdownChildren, escapeHtmlText, userQuestionHeading, isLongQuestion, tidyMarkdown, demoteHeadings, extractMessageMedia, classifyUserMessage, wrapUserCallout };
+    return { escapeCell, escapeInlineText, citationFootnote, markdownNode, markdownChildren, escapeHtmlText, userQuestionHeading, isLongQuestion, tidyMarkdown, demoteHeadings, extractMessageMedia, classifyUserMessage, wrapUserCallout };
   }
   globalThis.__MAIE_CREATE_MARKDOWN__ = createMarkdownTools;
 })();

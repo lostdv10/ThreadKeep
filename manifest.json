@@ -23,7 +23,7 @@
         "https://chat.deepseek.com/*",
         "https://claude.ai/*"
       ],
-      "js": ["settings.js", "resources.js", "collector.js", "markdown.js", "exporter.js", "ui-assets.js", "ui.js", "content.js"],
+      "js": ["settings.js", "resources.js", "collector.js", "markdown.js", "exporter.js", "ui-assets.js", "ui.js", "diagnostics.js", "content.js"],
       "run_at": "document_idle"
     }
   ]

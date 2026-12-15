@@ -49,8 +49,16 @@
   }
 
   // ── 图片数据解码与下载 ──
-  // 把 base64 data URL 解析为 {mime, bytes(Uint8Array)}；格式不对则抛错
-  // ThreadKeep 修复【问题 6】：原来只认 base64，内联 SVG 那种百分号编码的 data: URL 会报「无效图片数据」
+  // 图片与附件共用。支持 base64 和 data:image/svg+xml;charset=utf-8,%3Csvg...。
+  function readBlobAsDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  }
+
   function dataUrlBytes(dataUrl) {
     const match = /^data:([^;,]*)(?:;[^;,=]+=[^;,]*)*(;base64)?,([\s\S]*)$/i.exec(String(dataUrl || ''));
     if (!match) throw new Error('无效图片数据');
@@ -75,24 +83,29 @@
       if (!response.ok) throw new Error(`图片读取失败：HTTP ${response.status}`);
       const blob = await response.blob();
       if (blob.size > 15 * 1024 * 1024) throw new Error('图片超过 15 MB');
-      return { dataUrl: await new Promise((resolve, reject) => {
-        const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(blob);
-      }) };
+      return { dataUrl: await readBlobAsDataUrl(blob) };
     }
     return await chrome.runtime.sendMessage({ type: 'CGPT_EXPORT_FETCH_IMAGE', url: src, taskId });
   }
   // ── 附件发现、下载和文件名处理 ──
   // 清洗附件文件名：取首行、去路径、替换非法字符、去末尾点/空格、限制 100 字符
-  const safeAttachmentName = value => (String(value || 'attachment').split(/[\r\n]/)[0].trim().split(/[\\/]/).pop().replace(/[\\/:*?\"<>|]/g, '_').replace(/[. ]+$/g, '').slice(0, 100) || 'attachment');
+  function safeAttachmentName(value) {
+    const firstLine = String(value || 'attachment').split(/[\r\n]/)[0].trim();
+    const filename = firstLine.split(/[\\/]/).pop();
+    return filename.replace(/[\\/:*?"<>|]/g, '_').replace(/[. ]+$/g, '').slice(0, 100) || 'attachment';
+  }
+
   // 获取附件数据：blob: 在页面内读取（限制 25MB 并解析文件名）；其他地址交给后台脚本抓取
   async function getAttachmentData(url, taskId, signal) {
     if (url.startsWith('blob:')) {
-      const response = await fetch(url, { signal }); if (!response.ok) throw new Error(`附件读取失败：HTTP ${response.status}`);
-      const blob = await response.blob(); if (blob.size > 25 * 1024 * 1024) throw new Error('附件超过 25 MB');
+      const response = await fetch(url, { signal });
+      if (!response.ok) throw new Error(`附件读取失败：HTTP ${response.status}`);
+      const blob = await response.blob();
+      if (blob.size > 25 * 1024 * 1024) throw new Error('附件超过 25 MB');
       const disposition = response.headers.get('content-disposition') || '';
       const filenameMatch = disposition.match(/filename\*=UTF-8''([^;]+)|filename=\"?([^\";]+)\"?/i);
       const filename = filenameMatch ? decodeURIComponent(filenameMatch[1] || filenameMatch[2]) : '';
-      return { filename, dataUrl: await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(blob); }) };
+      return { filename, dataUrl: await readBlobAsDataUrl(blob) };
     }
     return await chrome.runtime.sendMessage({ type: 'CGPT_EXPORT_FETCH_ATTACHMENT', url, taskId });
   }

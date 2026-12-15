@@ -69,6 +69,7 @@
 | `manifest.json` | MV3 清单 |
 | `background.js` | 右键菜单、工具栏图标、跨域抓取图片/附件（可取消） |
 | `settings.js` | 设置默认值、校验、存储 |
+| `diagnostics.js` | 生成偏好设置中的独立 TXT 诊断报告 |
 | `collector.js` / `markdown.js` / `resources.js` / `exporter.js` | 采集、转换、资源、打包（沿用旧逻辑） |
 | `ui-source/panel.css`、`ui-source/panel.html` | 可编辑的界面样式与结构 |
 | `build_ui.py` | 在项目目录运行 `python build_ui.py`，重新生成 `ui-assets.js` |
