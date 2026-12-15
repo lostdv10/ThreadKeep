@@ -5,7 +5,7 @@
 (() => {
   'use strict';
   // platform：当前站点；isVisibleImage：判断图片是否有效（用于过滤头像等）
-  function createCollector(platform, isVisibleImage) {
+  function createCollector(platform, isVisibleImage, previewReply) {
   // 判断元素对应的消息角色（'user' / 'assistant' / null），同一节点可命中多个标记，以下从上到下取第一个有效角色
   function getChatGPTRole(el) {
     // 方式 1：旧版标记 data-message-author-role
@@ -208,7 +208,7 @@
   }
 
   // ChatGPT 采集当前已渲染消息（仅扫描当前 DOM）
-  function collectChatGPTMessages() {
+  function collectChatGPTMessages(pendingUnits = new Set()) {
     const out = [], seenNodes = new Set();
 
     // 新版 ChatGPT：时间线是虚拟化的，旧选择器可能一无所获。
@@ -239,7 +239,11 @@
         seenNodes.add(body);
         const text = (body.innerText || body.textContent || '').trim();
         const images = Array.from(body.querySelectorAll?.('img') || []).filter(isVisibleImage);
-        if (text || images.length) out.push({ role: item.role, body, text });
+        const unitKey = item.role === 'assistant' ? item.node.getAttribute('data-content-search-unit-key') : null;
+        if (text || images.length || pendingUnits.has(unitKey)) {
+          // 正文渲染后可能新增内层 data-message-id，沿用外层回复的标识。
+          out.push({ role: item.role, body, text, unitKey });
+        }
       }
     }
 
@@ -319,7 +323,7 @@
     const bottomOrder = scroller.scrollHeight - (scroller.scrollTop + rect.top - scrollerRect.top);
     // 优先使用站点标识。\u0000 是内部键各字段之间的空字符分隔符。
     const identityNode = message.body.closest('[data-message-id], [data-testid^="conversation-turn-"], [data-content-search-unit-key]');
-    const identity = identityNode?.getAttribute('data-message-id') || identityNode?.getAttribute('data-content-search-unit-key') || identityNode?.getAttribute('data-testid') || '';
+    const identity = message.unitKey || identityNode?.getAttribute('data-message-id') || identityNode?.getAttribute('data-content-search-unit-key') || identityNode?.getAttribute('data-testid') || '';
     let key;
     if (identity) key = `${message.role}\u0000${identity}`;
     else {
@@ -328,37 +332,177 @@
       occurrences.set(fingerprint, occurrence + 1);
       key = `${fingerprint}\u0000${Math.round(bottomOrder / 16)}\u0000${occurrence}`;
     }
-    return { key, clone, text, bottomOrder, role: message.role, liveText: message.text };
+    const viewportTop = scroller === document.scrollingElement ? 0 : scrollerRect.top;
+    const inViewport = rect.bottom >= viewportTop && rect.top <= viewportTop + scroller.clientHeight;
+    const offset = rect.top - viewportTop;
+    return { key, clone, text, bottomOrder, inViewport, offset, role: message.role, liveText: message.text };
   }
 
-  function hasMediaOrLink(body) {
-    return body.querySelector('img[src], svg, video, audio, canvas, iframe, a[href]');
+  // 采集和导出共用同一套前缀规则，避免把“ChatGPT 说：”当作正文。
+  const speakerPrefix = platform === 'chatgpt' ? /^(?:(?:\*\*ChatGPT\*\*|\*\*ChatGPT\s*说[：:]\*\*|#{1,6}\s*ChatGPT(?:\s*说[：:]?)?|ChatGPT\s*说[：:])\s*)+/i : platform === 'deepseek' ? /^(?:(?:\*\*DeepSeek\*\*|#{1,6}\s*DeepSeek)\s*)+/i : /^(?:(?:\*\*Claude\*\*|#{1,6}\s*Claude(?:\s*responded:?|\s*说[：:]?)?)\s*)+/i;
+
+  function stripSpeakerPrefix(text) {
+    let previous;
+    let result = text.trimStart();
+    do {
+      previous = result;
+      result = result.replace(speakerPrefix, '').trimStart();
+    } while (result !== previous);
+    return result;
   }
 
-  function captureChatGPTViewport(scroller, scan) {
+  function hasSnapshotContent(role, text, body) {
+    // DOM 文本可能包含按钮或隐藏文字。按导出时的格式去掉角色标题。
+    if (role === 'assistant' && previewReply) {
+      return Boolean(stripSpeakerPrefix(previewReply(body)).trim());
+    }
+    return Boolean(text || body.querySelector('img[src], svg, video, audio, canvas, iframe, a[href]'));
+  }
+
+  const maxMessageRetries = 30;
+
+  // 占位节点换成正文时，外层搜索标识可能变化。只用同一屏内唯一的辅助标识。
+  function getReplyAnchors(message) {
+    if (message.role !== 'assistant') return [];
+    const id = message.body.closest('[data-message-id]')?.getAttribute('data-message-id');
+    const turn = message.body.closest('[data-testid^="conversation-turn-"]')?.getAttribute('data-testid');
+    const anchors = [];
+    if (id) anchors.push('message:' + id);
+    if (turn) anchors.push('turn:' + turn);
+    return anchors;
+  }
+
+  function matchReplyKeys(entries, scan) {
+    const counts = new Map();
+    const visibleKeys = new Set(entries.map(entry => entry.info.key));
+    for (const { anchors } of entries) {
+      for (const anchor of anchors) counts.set(anchor, (counts.get(anchor) || 0) + 1);
+    }
+    for (const { info, anchors } of entries) {
+      const original = info.key;
+      const known = scan.aliases.get(original);
+      if (known && !visibleKeys.has(known)) info.key = known;
+      for (const anchor of anchors) {
+        if (counts.get(anchor) > 1) {
+          scan.replyKeys.set(anchor, null);
+          continue;
+        }
+        const candidate = scan.replyKeys.get(anchor);
+        if (!candidate || visibleKeys.has(candidate) || scan.snapshots.has(info.key)) continue;
+        const previous = scan.snapshots.get(candidate);
+        if (!previous || previous.hasContent) continue;
+        // 同一轮存在不同消息 ID 时，保留两条独立回复。
+        if (previous.messageId && info.messageId && previous.messageId !== info.messageId) continue;
+        info.key = candidate;
+        scan.aliases.set(original, candidate);
+        visibleKeys.add(candidate);
+      }
+      for (const anchor of anchors) {
+        if (!scan.replyKeys.has(anchor)) scan.replyKeys.set(anchor, info.key);
+      }
+    }
+  }
+
+  // 只记录出现过空快照的回复。相邻节点只留结构和标识，避免复制整段对话。
+  function recordReplyTrace(scan, entries, scroller, key) {
+    const snapshot = scan.snapshots.get(key);
+    const index = entries.findIndex(entry => entry.info.key === key);
+    const entry = entries[index];
+    const trace = snapshot.trace ??= { events: [], html: [] };
+    const event = {
+      attempt: scan.retryCounts.get(key) || 0,
+      scrollTop: scroller.scrollTop,
+      state: !entry ? 'missing' : snapshot.hasContent ? 'recovered' : 'empty'
+    };
+    if (entry) {
+      const body = entry.message.body;
+      const container = body.closest('[data-content-search-unit-key]') ||
+        body.closest('[data-testid^="conversation-turn-"]') || body;
+      const html = container.outerHTML || '';
+      event.textLength = entry.info.text.length;
+      event.bodyClass = body.className;
+      event.htmlLength = html.length;
+      // 保存首份、变化样本和最终结果。HTML 仅作为 JSON 字符串写入。
+      const sample = html.slice(0, 200000);
+      let version = trace.html.indexOf(sample);
+      if (version < 0 && (trace.html.length < 4 || snapshot.hasContent)) {
+        version = trace.html.push(sample) - 1;
+      }
+      if (version >= 0) event.htmlIndex = version;
+    }
+    const nearest = entries.slice().sort((a, b) =>
+      Math.abs(a.info.bottomOrder - snapshot.bottomOrder) - Math.abs(b.info.bottomOrder - snapshot.bottomOrder)
+    ).slice(0, 5);
+    event.nearby = nearest.map(({ info, message, anchors }) => ({
+      role: info.role, unit: message.unitKey, anchors, offset: info.offset,
+      tag: message.body.tagName, textLength: info.text.length
+    }));
+    trace.events.push(event);
+  }
+
+  function captureChatGPTViewport(scroller, scan, pendingMessageKeys) {
     const { snapshots, edges, retryCounts } = scan;
-    const pendingMessageKeys = [];
     const windowKeys = [];
     const occurrences = new Map();
     const scrollerRect = scroller.getBoundingClientRect();
-    for (const message of collectChatGPTMessages()) {
+    const pendingUnits = new Set();
+    for (const key of pendingMessageKeys) {
+      const unitKey = snapshots.get(key).unitKey;
+      if (unitKey) pendingUnits.add(unitKey);
+    }
+    const entries = collectChatGPTMessages(pendingUnits).map(message => {
       const info = buildChatGPTMessageSnapshot(message, occurrences, scroller, scrollerRect);
+      const anchors = getReplyAnchors(message);
+      info.messageId = anchors.find(anchor => anchor.startsWith('message:'));
+      return { message, info, anchors };
+    });
+    matchReplyKeys(entries, scan);
+    const traceKeys = new Set(pendingMessageKeys);
+    for (const { message, info, anchors } of entries) {
       const { key } = info;
-      if (!snapshots.has(key)) snapshots.set(key, {
-        role: info.role, body: info.clone, text: info.text, liveText: info.liveText,
-        bottomOrder: info.bottomOrder, firstSeen: snapshots.size
-      });
-      const snap = snapshots.get(key);
-      if (!snap.text && !hasMediaOrLink(snap.body)) {
-        if (info.text || hasMediaOrLink(info.clone)) {
-          Object.assign(snap, { body: info.clone, text: info.text, liveText: info.liveText });
-          scan.repaired++;
-        } else if ((retryCounts.get(key) || 0) < 5) pendingMessageKeys.push(key);
+      // 已确认的正文只转换一次。空快照留在当前位置等待下一次读取。
+      const previous = snapshots.get(key);
+      if (previous && !info.text && !message.body.querySelector('img')) {
+        windowKeys.push(key);
+        continue;
+      }
+      if (!previous?.hasContent) {
+        const hasContent = hasSnapshotContent(info.role, info.text, info.clone);
+        if (info.role === 'assistant' && (!previous && !hasContent || previous?.trace && hasContent)) {
+          traceKeys.add(key);
+        }
+        snapshots.set(key, {
+          trace: previous?.trace,
+          role: info.role, body: info.clone, text: info.text, liveText: info.liveText,
+          bottomOrder: previous?.bottomOrder ?? info.bottomOrder,
+          firstSeen: previous?.firstSeen ?? snapshots.size,
+          missingReads: previous?.missingReads ?? 0,
+          unitKey: message.unitKey,
+          messageId: info.messageId ?? previous?.messageId,
+          hasTurnId: anchors.some(anchor => anchor.startsWith('turn:')) || previous?.hasTurnId,
+          previousReply: previous?.previousReply,
+          hasContent
+        });
+        // 虚拟列表会预先创建屏幕外的占位节点，进入视口后再开始计时。
+        if (!hasContent && info.inViewport && (retryCounts.get(key) || 0) < maxMessageRetries) {
+          pendingMessageKeys.add(key);
+        }
       }
       if (!edges.has(key)) edges.set(key, new Set());
       windowKeys.push(key);
     }
 
+    // 记住占位回复前面的助手节点。上方正文展开后，旧 scrollTop 会失效。
+    let previousReply;
+    for (const { info } of entries) {
+      if (info.role !== 'assistant') continue;
+      const snapshot = snapshots.get(info.key);
+      if (!snapshot.hasContent && previousReply) snapshot.previousReply = previousReply;
+      previousReply = info.key;
+    }
+    for (const key of traceKeys) {
+      if (snapshots.get(key).role === 'assistant') recordReplyTrace(scan, entries, scroller, key);
+    }
     // 同屏看到 A、B、C 时，记下 A 在 B 前、B 在 C 前。
     for (let i = 1; i < windowKeys.length; i++) {
       const before = windowKeys[i - 1], after = windowKeys[i];
@@ -366,21 +510,70 @@
         edges.get(before).add(after);
       }
     }
-    return pendingMessageKeys;
+    return new Map(entries.map(({ info, message }) => [info.key, message.body]));
   }
 
   async function readChatGPTViewportWithRetries(scroller, scan) {
     const { retryCounts } = scan;
-    let pendingMessageKeys = captureChatGPTViewport(scroller, scan);
-    while (pendingMessageKeys.length) {
-      for (const key of pendingMessageKeys) retryCounts.set(key, (retryCounts.get(key) || 0) + 1);
-      await waitForTimeline(300);
-      pendingMessageKeys = captureChatGPTViewport(scroller, scan);
+    // 同一屏重读时沿用待补采名单，节点暂时消失也继续等待。
+    const pendingMessageKeys = new Set();
+    captureChatGPTViewport(scroller, scan, pendingMessageKeys);
+    let resumeTop;
+    const repositioned = new Set();
+    try {
+      while (pendingMessageKeys.size) {
+        for (const key of pendingMessageKeys) {
+          retryCounts.set(key, (retryCounts.get(key) || 0) + 1);
+        }
+        await waitForTimeline(300);
+        const currentBodies = captureChatGPTViewport(scroller, scan, pendingMessageKeys);
+        let moved = false;
+        for (const key of pendingMessageKeys) {
+          const snapshot = scan.snapshots.get(key);
+          if (!currentBodies.has(key)) {
+            snapshot.missingReads++;
+            const preceding = currentBodies.get(snapshot.previousReply);
+            if (preceding && !moved && !repositioned.has(key) && snapshot.missingReads >= 2) {
+              // 让上一条回复的末尾落在视口上部，留出空间显示下一轮问答。
+              const viewportTop = scroller === document.scrollingElement ? 0 : scroller.getBoundingClientRect().top;
+              const bottom = preceding.getBoundingClientRect().bottom - viewportTop;
+              const distance = bottom - scroller.clientHeight * 0.2;
+              if (distance > 0) {
+                resumeTop ??= scroller.scrollTop;
+                scroller.scrollTop += distance;
+                repositioned.add(key);
+                moved = true;
+              }
+            }
+          }
+          if (scan.snapshots.get(key).hasContent || retryCounts.get(key) >= maxMessageRetries) {
+            pendingMessageKeys.delete(key);
+          }
+        }
+      }
+    } finally {
+      if (resumeTop !== undefined) {
+        scroller.scrollTop = resumeTop;
+        await waitForTimeline(300);
+      }
     }
   }
 
+  // 按最终快照统计，包括稍后重新出现并恢复正文的消息。
+  function summarizeRetries({ snapshots, retryCounts }) {
+    let repaired = 0;
+    let timedOut = 0;
+    for (const [key, attempts] of retryCounts) {
+      const snapshot = snapshots.get(key);
+      if (snapshot.hasContent) repaired++;
+      else if (attempts >= maxMessageRetries) timedOut++;
+    }
+    const triggered = retryCounts.size;
+    return { triggered, repaired, timedOut, unfinished: triggered - repaired - timedOut };
+  }
+
   // 排序单位是整条消息快照，正文中的段落和图片随消息一起移动。
-  function orderChatGPTMessages(snapshots, edges) {
+  function orderChatGPTMessages({ snapshots, edges, retryCounts }) {
     // 计算入度（有多少消息必须排在它前面）
     const indegree = new Map();
     for (const key of snapshots.keys()) indegree.set(key, 0);
@@ -418,7 +611,11 @@
     const messages = orderedKeys.map(key => {
       // ThreadKeep 新增：liveText 保留“页面上实时渲染”时的文本，用于之后判断缓存是否过期（见 content.js）
       const { role, body, text, liveText } = snapshots.get(key);
-      return { role, body, text, liveText };
+      const attempts = retryCounts.get(key) || 0;
+      const { missingReads, unitKey, messageId, hasTurnId } = snapshots.get(key);
+      const identifiers = [unitKey && '搜索单元', messageId && '消息', hasTurnId && '对话轮次'].filter(Boolean);
+      const trace = snapshots.get(key).trace;
+      return { role, body, text, liveText, attempts, missingReads, identifiers, retryLimit: maxMessageRetries, trace };
     });
     return { messages, orderConflicts };
   }
@@ -443,8 +640,8 @@
     let reachedTop = false;
     let topStable = 0;
     let bottomSettled = false;   // ThreadKeep 新增：底部内容是否已确认加载稳定
-    // retryCounts 按消息键跨轮计数；repaired 统计成功恢复的条数。
-    const scan = { snapshots, edges, retryCounts: new Map(), repaired: 0 };
+    // 同一条消息在不同屏出现时，沿用之前的重试次数。
+    const scan = { snapshots, edges, retryCounts: new Map(), replyKeys: new Map(), aliases: new Map() };
 
     try {
       // 关闭平滑滚动，保证 scrollTop 立即生效；先跳到底部再向上扫描
@@ -478,9 +675,9 @@
             previousTop = scroller.scrollTop;
             continue;
           }
-          // 顶部连续 3 次无新增内容才认为真正到达对话起点
+          // 顶部连续 10 次无新增内容才认为真正到达对话起点
           topStable++;
-          if (topStable >= 3) { reachedTop = true; break; }
+          if (topStable >= 10) { reachedTop = true; break; }
           continue;
         }
         if (now === before || now === previousTop) stagnant++;
@@ -495,14 +692,19 @@
       scroller.style.scrollBehavior = originalBehavior;
     }
 
-    const { messages, orderConflicts } = orderChatGPTMessages(snapshots, edges);
-    return { messages, scanned, complete: reachedTop && scanned < maxPasses, orderConflicts, bottomSettled, repaired: scan.repaired };
+    const { messages, orderConflicts } = orderChatGPTMessages(scan);
+    const retryStats = summarizeRetries(scan);
+    return {
+      messages, scanned, complete: reachedTop && scanned < maxPasses,
+      orderConflicts, bottomSettled, retryStats, repaired: retryStats.repaired
+    };
   }
 
     // 页面读取和缓存检查使用当前平台的采集器。
     const collectMessages = platform === 'chatgpt' ? collectChatGPTMessages : collectDeepSeekOrClaudeMessages;
     return {
       collectMessages,
+      stripSpeakerPrefix,
       roleOf: getChatGPTRole,
       findBody: findChatGPTMessageBody,
       findTimelineScroller: findChatGPTScroller,

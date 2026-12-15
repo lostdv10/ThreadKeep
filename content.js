@@ -24,11 +24,21 @@
   const { isVisibleImage, classifyImage, dataUrlBytes, extensionFor, getImageData,
     safeAttachmentName, getAttachmentData, findAttachmentCandidates, extensionFromMime, extensionFromBytes, imageCounts } = globalThis.__MAIE_RESOURCES__;
   const { roleOf, findBody, collectPlatformMessages, findPlatformScrollContainer,
-    collectPlatformMessagesAcrossHistory, collectMessages, findTimelineScroller,
-    collectMessagesAcrossHistory } = globalThis.__MAIE_CREATE_COLLECTOR__(platform, isVisibleImage);
+    collectPlatformMessagesAcrossHistory, collectMessages, stripSpeakerPrefix, findTimelineScroller,
+    collectMessagesAcrossHistory } = globalThis.__MAIE_CREATE_COLLECTOR__(platform, isVisibleImage, previewReply);
   const { escapeCell, markdownNode, markdownChildren, escapeHtmlText, userQuestionHeading, isLongQuestion, tidyMarkdown, demoteHeadings,
     extractMessageMedia, classifyUserMessage, wrapUserCallout } = globalThis.__MAIE_CREATE_MARKDOWN__(platform);
   const { cleanName, getConversationTitle, downloadTextFile, crc32, zipStore, zipStoreAsync } = globalThis.__MAIE_CREATE_EXPORTER__(platformInfo, platform);
+
+  // 采集时试转正文。独立的引用表避免试读改变正式导出的脚注编号。
+  function previewReply(body) {
+    const images = new Map();
+    for (const image of body.querySelectorAll('img')) {
+      if (isVisibleImage(image)) images.set(image, { fallback: image.getAttribute('src') });
+    }
+    const preview = markdownChildren(body, images, { byUrl: new Map(), entries: [] });
+    return tidyMarkdown(preview);
+  }
 
   // ====================================================================
   // 1. 界面与设置
@@ -111,12 +121,35 @@
   // （页面出现新消息时，屏幕上会有缓存中没有的内容，此时放弃缓存重新扫描）
   function reusableHistory() {
     if (!settings.reuseLoaded || settings.historyMode === 'loaded' || !pageCache) return null;
+    const stats = pageCache.history.retryStats;
+    if (stats?.timedOut || stats?.unfinished || pageCache.hasEmptyReplies) return null;
     if (pageCache.url !== location.href || pageCache.mode !== settings.historyMode) return null;
     if (Date.now() - pageCache.time > 10 * 60 * 1000) return null;
     const current = collectMessages();
     if (!current.length) return null;
     for (const m of current) if (!pageCache.keys.has(fingerprint(m))) return null;
     return pageCache.history;
+  }
+
+  // 按实际观察到的阶段归类，媒体节点可能只是装饰图标。
+  function diagnoseEmptyReply(message, beforeCleanup, beforePrefix, afterPrefix) {
+    if (message.attempts > 0 && message.missingReads === message.attempts) {
+      return `补采期间始终未匹配到原消息（可用标识：${message.identifiers?.join('、') || '仅内容和位置'}）`;
+    }
+    if (message.attempts >= message.retryLimit && beforePrefix.trim() && !afterPrefix.trim()) {
+      return '正文补采超时，去掉说话人前缀后正文为空';
+    }
+    if (afterPrefix.trim()) return '标题处理后正文为空';
+    if (beforePrefix.trim()) return '去掉说话人前缀后正文为空';
+    if (beforeCleanup.trim()) return 'Markdown 清理后正文为空';
+    if (message.text?.trim()) return '已采到文字，转换后正文为空';
+    if (message.body.querySelector('img[src], svg, video, audio, canvas, iframe')) {
+      return '检测到媒体节点，未生成可导出的正文';
+    }
+    if (message.body.querySelector('a[href]')) return '检测到链接，未生成可导出的正文';
+    if (message.attempts >= message.retryLimit) return '正文补采超时';
+    if (message.attempts) return '补采未完成，快照仍为空';
+    return '采集快照为空，未触发补采';
   }
   // 扫描进度 -> 0~24%（采集阶段）；轮数越多越接近 24%
   const collectPercent = passes => 2 + 22 * (1 - Math.exp(-(passes || 0) / 40));
@@ -339,6 +372,9 @@
         includeCode: settings.includeCode, codeLang: settings.codeLanguage, latexSource: settings.latexSource
       };
       const mdParts = [];   // 每条消息转换后的 Markdown 片段
+      const diagnostics = [];
+      let emptyAssistantReplies = 0;
+      const emptyReasons = new Map();
       for (let mi = 0; mi < messages.length; mi++) {
         checkCancelled();
         progress(50 + 24 * (mi / messages.length));
@@ -349,6 +385,7 @@
         // 关闭图片导出时，去掉图片引用并替换为说明文字
         if (platform === 'chatgpt' && !wantImages) md = md.replace(/<!-- 图片类型：[\s\S]*?-->\s*/g, '').replace(/!\[[^\]]*\]\([^)]*\)/g, '（图片已按设置跳过）');
         // 压缩多余空行；若转换结果为空，则回退为纯文本
+        const beforeCleanup = md;
         md = tidyMarkdown(md);   // ThreadKeep：合并相邻加粗、清理空白行、压缩空行（围栏代码块内部不动）
         if (!md && m.text) md = m.text;
         // 用户消息：反馈 -> “## 用户反馈”（可套 Callout）；提问 -> 红色一级标题，并附上图片/附件
@@ -364,14 +401,35 @@
           }
         } else {
           // 助手消息：去掉站点注入的“ChatGPT 说：”等说话人前缀，统一输出为“## 平台名”标题
-          const speakerPrefix = platform === 'chatgpt' ? /^(?:(?:\*\*ChatGPT\*\*|\*\*ChatGPT\s*说[：:]\*\*|#{1,6}\s*ChatGPT(?:\s*说[：:]?)?|ChatGPT\s*说[：:])\s*)+/i : platform === 'deepseek' ? /^(?:(?:\*\*DeepSeek\*\*|#{1,6}\s*DeepSeek)\s*)+/i : /^(?:(?:\*\*Claude\*\*|#{1,6}\s*Claude(?:\s*responded:?|\s*说[：:]?)?)\s*)+/i;
-          md = md.trimStart();
-          let previous;
-          do { previous = md; md = md.replace(speakerPrefix, '').trimStart(); } while (md !== previous);
+          const beforePrefix = md;
+          md = stripSpeakerPrefix(md);
+          const afterPrefix = md;
           // ThreadKeep 新增：降级回复里的标题（### 起），回复里的 # / ## 不再和提问、「## 助手」同级
           if (settings.demoteHeadings !== false) md = demoteHeadings(md, 2);   // 没有「## ChatGPT」后，回复里最高的标题对应 ##   // 默认开启；旧版 settings.js 没有这个键时也照常生效
           // ThreadKeep 3.2：不再输出「## ChatGPT」标题（大纲里每轮都重复一条），回复紧跟在提问标题后面
-          mdParts.push(md || '> [!warning] 采集为空\n> 导出时这条消息没有渲染出正文。可重新导出；若反复出现，请附诊断报告。');
+          if (downloadAssets && m.trace) {
+            const report = {
+              messageNumber: mi + 1,
+              result: md.trim() ? 'recovered' : 'empty',
+              attempts: m.attempts, missingReads: m.missingReads,
+              markdownLength: beforeCleanup.trim().length,
+              ...m.trace
+            };
+            diagnostics.push({
+              name: `diagnostics/reply-${mi + 1}-${report.result}.json`,
+              data: JSON.stringify(report, null, 2)
+            });
+          }
+          if (!md.trim()) {
+            emptyAssistantReplies++;
+            if (pageCache?.history === history) pageCache.hasEmptyReplies = true;
+            const reason = diagnoseEmptyReply(m, beforeCleanup, beforePrefix, afterPrefix);
+            emptyReasons.set(reason, (emptyReasons.get(reason) || 0) + 1);
+            const retries = m.attempts === undefined ? '未启用补采'
+              : `重试 ${m.attempts}/${m.retryLimit} 次 · 其中未匹配到原消息 ${m.missingReads} 次`;
+            md = `> [!warning] 采集为空\n> 第 ${mi + 1} 条导出消息 · ${reason}\n> ${retries} · 快照文字 ${m.text?.trim().length || 0} 字符 · 转换原文 ${beforeCleanup.trim().length} 字符`;
+          }
+          mdParts.push(md);
         }
       }
       checkCancelled();
@@ -383,13 +441,22 @@
       const totalImages = sum(imageCounters);
       const assetLine = !wantImages && !wantAttachments ? '关闭'
         : downloadAssets ? `开启（成功打包附件 ${attachmentCount} 个；失败时保留原链接）` : '仅保留原链接（Markdown 格式不打包文件）';
+      const stats = history.retryStats;
       const header = [
         `# ${title}`, '',
         `> 导出时间：${new Date().toLocaleString()}`,
+        `> 识别消息：${history.messages.length} 条`,
         `> 导出消息：${messages.length} 条`,
         ...(platform === 'chatgpt' ? [`> 图片分类：用户上传 ${imageCounters['user-uploaded']} 张 / 助手生成 ${imageCounters['assistant-generated']} 张 / 引用或嵌入 ${imageCounters.referenced} 张`] : []),
         ...(history.scanned ? [`> 历史扫描：${history.scanned} 轮；${history.complete ? '已遍历到页面底部' : '未能确认遍历到页面底部'}`] : []),
-        ...(history.repaired ? [`> 补采：恢复 ${history.repaired} 条首次滚动时尚未渲染的消息`] : []),        
+        ...(stats ? [
+          `> 触发补采：${stats.triggered} 条`,
+          `> 补采成功：${stats.repaired} 条`,
+          `> 补采超时：${stats.timedOut} 条`,
+          `> 补采未完成：${stats.unfinished} 条`
+        ] : []),
+        `> Markdown 转换为空：${emptyAssistantReplies} 条助手回复`,
+        ...Array.from(emptyReasons, ([reason, count]) => `> 空回复原因：${reason}（${count} 条）`),
         // ThreadKeep 新增：滚到底后页面内容超时仍在变化（如 AI 仍在生成回复），提示最新消息可能不完整
         ...(history.bottomSettled === false ? ['> 注意：滚动到底部后页面内容仍在变化（可能仍在生成回复），最后几条消息可能不完整。'] : []),
         ...(history.orderConflicts ? [`> 顺序约束冲突：${history.orderConflicts} 条消息采用位置回退排序，请核对该部分`] : []),
@@ -407,8 +474,9 @@
       const markdown = (settings.includeMetadata === false ? header.slice(0, 2) : header).concat(mdParts).join('\n\n') + citationDefinitions + warningText;
       const fileBase = buildFileBase(title);
       const markdownName = `${fileBase}.md`;
-      // 输出方式：自动 = 无资源 .md / 有资源 .zip；也可在设置中固定为 .md 或 .zip
-      const asZip = settings.outputFormat === 'zip' || (settings.outputFormat === 'auto' && hasAssetContent);
+      files.push(...diagnostics);
+      const asZip = settings.outputFormat === 'zip' ||
+        (settings.outputFormat === 'auto' && (hasAssetContent || diagnostics.length > 0));
       let outputNames;
       if (!asZip) {
         progress(90);
