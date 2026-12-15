@@ -9,6 +9,7 @@
 
 
 
+  // ── 代码块识别与围栏 ──
   // ===================== ThreadKeep 新增：代码块头部 / 链接清理 / 卡片图示 =====================
 
   // 代码块头部的语言标签 -> 围栏语言名（“纯文本”→ text，“C”→ c，“C++”→ cpp ……）；认不出来则返回空串
@@ -48,6 +49,7 @@
     const fence = '`'.repeat(Math.max(3, ...runs.map(run => run.length + 1)));
     return `\n\n${fence}${lang || ''}\n${body}\n${fence}\n\n`;
   }
+  // ── 链接清理 ──
   // 去掉链接里 ChatGPT 自动加的追踪参数 utm_source=chatgpt.com
   function cleanHref(href) {
     try {
@@ -66,6 +68,7 @@
     } catch (_) { return false; }
   }
 
+  // ── 交互组件与卡片 ──
   // 布局方向：row（横排的格子）/ column（竖排）/ null。
   // 优先读采集阶段在页面上实际量到的标记 data-tk-layout（克隆出来的节点没有样式，必须靠它）；
   // 其次看节点是否仍在页面上（直接读计算样式）；最后退回 class / 行内样式里的 flex、grid 提示
@@ -369,6 +372,7 @@
     return '\n\n' + quoted.join('\n') + '\n\n';
   }
 
+  // ── HTML 节点递归转换为 Markdown ──
   // 按“子节点列表”转换，并识别“代码块头部 + 代码块主体”的搭配：头部的文字（C / 纯文本 ……）作为围栏语言，不再单独输出
   function markdownChildren(node, imageMap, ctx) {
     const nodes = Array.from(node.childNodes);
@@ -562,6 +566,7 @@
     return children;
   }
 
+  // ── 文本转义与提问标题 ──
   // HTML 转义（用于写入标题里的 <span>）
   function escapeHtmlText(value) {
     return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
@@ -604,23 +609,31 @@
     return `# <span style="color: red;">${escapeHtmlText(out || '（空白提问）')}</span>`;
   }
 
+  // ── Markdown 空白、行首标记与标题层级 ──
+  // 例如四个反引号开启的代码块，三个反引号无法关闭。
+  const FENCE_START = /^\s{0,3}(`{3,}|~{3,})/;
+  function closesFence(line, match, opening) {
+    return match && match[1][0] === opening[0] && match[1].length >= opening.length
+      && /^\s*(`{3,}|~{3,})\s*$/.test(line);
+  }
+
   // ThreadKeep 新增：整理 Markdown（只处理围栏代码块之外的内容）——
   // 合并相邻加粗（**A****B** -> **AB**，常见于 CAN_H 这类被拆开的词）、清掉只含空白的行、连续空行最多保留一个
   function tidyMarkdown(md) {
     const out = [];
     let fence = null, blank = 0;
     for (const raw of String(md).split('\n')) {
-      const m = /^\s{0,3}(`{3,}|~{3,})/.exec(raw);
+      const m = FENCE_START.exec(raw);
       if (fence) {
         out.push(raw);
-        if (m && m[1][0] === fence[0] && m[1].length >= fence.length && /^\s*(`{3,}|~{3,})\s*$/.test(raw)) fence = null;
+        if (closesFence(raw, m, fence)) fence = null;
         continue;
       }
       if (m) { fence = m[1]; blank = 0; out.push(raw); continue; }
       if (!raw.trim()) { if (++blank <= 1) out.push(''); continue; }
       blank = 0;
       // 行内代码保持原样，其余部分合并相邻加粗
-      out.push(raw.split(/(`[^`]*`)/).map((part, i) => i % 2 ? part : part.replace(/\*\*\*\*/g, '')).join(''));
+      out.push(raw.replace(/^( {0,3})\+(?=[ \t])/, '$1\\+').split(/(`[^`]*`)/).map((part, i) => i % 2 ? part : part.replace(/\*\*\*\*/g, '')).join(''));
     }
     return out.join('\n').trim();
   }
@@ -632,8 +645,8 @@
     const found = [];
     let fence = null;
     lines.forEach((line, index) => {
-      const f = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
-      if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length && /^\s*(`{3,}|~{3,})\s*$/.test(line)) fence = null; return; }
+      const f = FENCE_START.exec(line);
+      if (fence) { if (closesFence(line, f, fence)) fence = null; return; }
       if (f) { fence = f[1]; return; }
       const h = /^(#{1,6})\s+(.*)$/.exec(line);
       if (h) found.push({ index, level: h[1].length, text: h[2] });
@@ -647,6 +660,7 @@
     return lines.join('\n');
   }
 
+  // ── 消息媒体、用户反馈与 Callout ──
   // 提问文字已移入标题时，把图片 / 附件 / 音视频 / 嵌入内容单独提取，保留在消息原位置
   // Keep non-text payloads at their original message position when the text
   // itself has moved into the question heading.

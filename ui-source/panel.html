@@ -1,0 +1,136 @@
+<!-- 三个入口始终常驻，层级高于所有展开面板 -->
+<div class="launcher v6-launcher" id="launcher" aria-label="ThreadKeep 常驻操作">
+  <button class="launch-read" id="launchRead"><span class="action-icon">⌕</span><span>读取页面</span></button>
+  <button class="launch-export" id="launchExport"><span class="action-icon">↗</span><span id="exportButtonText">导出对话</span></button>
+  <button class="launch-settings" id="launchSettings"><span class="action-icon">⚙</span><span>偏好设置</span></button>
+</div>
+
+<!-- 页面预览窗口：读取和导出共用同一界面 -->
+<section class="device v6-panel hidden" id="previewPanel" aria-label="当前页面与导出状态">
+  <header class="device-head">
+    <div class="brand"><span class="brand-mark">tk</span><span>ThreadKeep</span></div>
+    <div class="head-right"><span class="status-dot" id="statusDot"></span><span id="statusText">READY</span><button class="head-icon" id="closePreview" title="关闭窗口" aria-label="关闭窗口">×</button></div>
+  </header>
+  <div class="content preview-content">
+    <div class="panel-kicker" id="pageKicker">CHATGPT · 当前页面</div>
+    <div class="preview-title-row"><div><h2 id="pageTitle">尚未读取当前页面</h2><p id="pageSubtitle">读取页面后，这里会显示当前对话的基本信息。</p></div><span class="state-chip idle" id="readState">未读取</span></div>
+    <div class="summary unread" id="pageSummary">
+      <div class="empty-read"><span class="empty-icon">⌁</span><div><b>等待读取页面</b><small>不会自动扫描页面。点击右下方常驻的「读取页面」即可查看消息与资源统计。</small></div></div>
+    </div>
+    <div class="preview-divider"></div>
+    <div class="section-line"><span>COLLECTION / 采集状态</span><span class="subtle-label" id="collectionLabel">等待读取</span></div>
+    <div class="collection-row"><span class="collection-icon">◎</span><div><b id="collectionTitle">尚未开始页面读取</b><small id="collectionDesc">读取页面只生成预览，不会开始导出。</small></div></div>
+    <div class="progress-wrap hidden" id="progressWrap">
+      <div class="progress-meta"><span id="progressLabel">正在准备导出</span><b id="progressPercent">0%</b></div>
+      <div class="progress-track"><span id="progressBar"></span></div>
+      <div class="progress-steps"><span class="current" data-step="0">采集</span><i></i><span data-step="1">资源</span><i></i><span data-step="2">转换</span><i></i><span data-step="3">打包</span></div>
+    </div>
+    <div class="result-card hidden" id="resultCard"><span class="result-mark" id="resultMark">✓</span><div><b id="resultTitle">导出完成</b><small id="resultDesc">演示任务已完成。</small></div></div>
+    <button class="preview-toggle hidden" id="resultTreeToggle" style="margin-top:10px"><span>⌘　查看导出文件结构</span><strong id="resultTreeArrow">＋</strong></button>
+    <div class="tree hidden" id="resultTree"></div>
+    <div class="helper-note"><span>✦</span><span>页面信息预览与导出是两个独立动作。已读取的页面再次导出时，会复用已确认的加载状态；页面出现新内容时自动重新扫描。</span></div>
+  </div>
+</section>
+
+<!-- 设置窗口：独立于页面读取，五个标签 -->
+<section class="device v6-panel settings-panel hidden" id="settingsPanel" aria-label="偏好设置">
+  <header class="device-head">
+    <div class="brand"><span class="brand-mark">tk</span><span>偏好设置</span></div>
+    <div class="head-right"><span class="settings-caption">PREFERENCES</span><button class="head-icon" id="closeSettings" title="关闭窗口" aria-label="关闭设置窗口">×</button></div>
+  </header>
+  <nav class="setting-tabs v6-setting-tabs" aria-label="设置分类">
+    <button class="setting-tab active" data-setting-tab="general">常规</button>
+    <button class="setting-tab" data-setting-tab="export">导出</button>
+    <button class="setting-tab" data-setting-tab="content">内容</button>
+    <button class="setting-tab" data-setting-tab="format">格式</button>
+    <button class="setting-tab" data-setting-tab="theme">主题</button>
+  </nav>
+  <div class="settings-scroll">
+    <section class="setting-pane" id="setting-general">
+      <div class="settings-intro"><div class="panel-kicker">GENERAL / PREFERENCES</div><h2>使用习惯</h2><p>控制 ThreadKeep 的日常行为与反馈方式。</p></div>
+      <div class="sect">INTERACTION / 交互</div>
+      <div class="settings-list">
+        <label class="setting-row"><span><b>导出完成后显示结果</b><small>展示文件名称、消息数量和资源处理结果</small></span><input type="checkbox" data-key="showResult" checked></label>
+        <label class="setting-row"><span><b>记住上次使用的选项</b><small>下次打开时沿用采集范围与导出偏好</small></span><input type="checkbox" data-key="rememberOptions" checked></label>
+        <label class="setting-row"><span><b>操作前显示确认提示</b><small>开始导出前显示本次任务的简要检查</small></span><input type="checkbox" data-key="confirmBeforeExport"></label>
+        <label class="setting-row"><span><b>显示轻量操作提示</b><small>读取、取消和导出完成时提供状态反馈</small></span><input type="checkbox" data-key="showToasts" checked></label>
+      </div>
+      <div class="sect">SMART LOADING / 智能加载</div>
+      <div class="setting-note"><b>复用已确认的页面加载状态</b><p>如果已经读取过页面，或通过其他可靠方式确认历史内容已加载，点击导出时跳过重复滚动页面的步骤。</p><span class="planned">已启用 · 读取页面后导出会自动复用</span></div>
+      <div class="settings-list" style="margin-top:8px"><label class="setting-row"><span><b>复用已确认的页面加载状态</b><small>关闭后每次导出都会重新滚动并扫描整个对话</small></span><input type="checkbox" data-key="reuseLoaded"></label></div>
+    </section>
+    <section class="setting-pane hidden" id="setting-export">
+      <div class="settings-intro"><div class="panel-kicker">EXPORT / COLLECTION</div><h2>导出行为</h2><p>设置采集范围、输出类型与导出前后的处理方式。</p></div>
+      <div class="sect">COLLECTION SCOPE / 采集范围</div>
+      <div class="choices">
+        <label class="choice"><input type="radio" name="scope" data-key="historyMode" value="auto" checked><span><b>完整历史</b><small>尝试加载并采集完整对话内容</small></span></label>
+        <label class="choice"><input type="radio" name="scope" data-key="historyMode" value="loaded"><span><b>当前已加载</b><small>仅保存页面中已经加载的消息</small></span></label>
+      </div>
+      <div class="sect">OUTPUT TYPE / 导出格式</div>
+      <div class="choices">
+        <label class="choice"><input type="radio" name="format" data-key="outputFormat" value="auto" checked><span><b>自动选择</b><small>无资源时使用 Markdown，有资源时使用 ZIP</small></span></label>
+        <label class="choice"><input type="radio" name="format" data-key="outputFormat" value="md"><span><b>Markdown</b><small>只生成 .md 文件</small></span></label>
+        <label class="choice"><input type="radio" name="format" data-key="outputFormat" value="zip"><span><b>ZIP 压缩包</b><small>对话与图片、附件一起归档</small></span></label>
+      </div>
+      <div class="sect">BEFORE EXPORT / 导出前处理</div>
+      <div class="settings-list">
+        <label class="setting-row"><span><b>导出前检查内容完整性</b><small>提示可能未加载完成的历史消息</small></span><input type="checkbox" data-key="checkIntegrity" checked></label>
+        <label class="setting-row"><span><b>导出前确认资源数量</b><small>检查图片和附件是否可访问</small></span><input type="checkbox" data-key="checkResources" checked></label>
+        <label class="setting-row"><span><b>保留归档文件结构预览</b><small>在页面预览窗口中可选查看目录结构</small></span><input type="checkbox" data-key="keepTreePreview" checked></label>
+      </div>
+    </section>
+    <section class="setting-pane hidden" id="setting-content">
+      <div class="settings-intro"><div class="panel-kicker">CONTENT / INCLUDE</div><h2>导出内容</h2><p>选择需要保留的消息类型和资源。</p></div>
+      <div class="sect">MESSAGES / 消息</div>
+      <div class="checkgrid">
+        <label class="check"><input type="checkbox" data-key="includeUser">用户消息</label><label class="check"><input type="checkbox" data-key="includeAssistant">AI 回复</label>
+        <label class="check"><input type="checkbox" disabled>系统提示<em class="na">暂不支持</em></label><label class="check"><input type="checkbox" disabled>隐藏消息<em class="na">暂不支持</em></label>
+      </div>
+      <div class="sect">RESOURCES / 资源</div>
+      <div class="checkgrid">
+        <label class="check"><input type="checkbox" data-key="includeImages">图片</label><label class="check"><input type="checkbox" disabled>普通附件<em class="na">不导出</em></label>
+        <label class="check"><input type="checkbox" data-key="includeCode">代码块</label><label class="check"><input type="checkbox" data-key="includeCitations">来源引用</label>
+      </div>
+      <div class="sect">EXTRA / 其他信息</div>
+      <div class="checkgrid">
+        <label class="check"><input type="checkbox" data-key="includeMetadata">对话元信息</label><label class="check"><input type="checkbox" disabled>时间戳<em class="na">暂不支持</em></label>
+        <label class="check"><input type="checkbox" data-key="distinguishFeedback">用户提问/反馈区分</label><label class="check"><input type="checkbox" disabled>消息编辑记录<em class="na">暂不支持</em></label>
+      </div>
+    </section>
+    <section class="setting-pane hidden" id="setting-format">
+      <div class="settings-intro"><div class="panel-kicker">FORMAT / MARKDOWN</div><h2>文件与格式</h2><p>控制文件命名、资源组织和 Markdown 输出规则。</p></div>
+      <div class="sect">FILE NAMING / 文件命名</div>
+      <label class="field-label">对话文件名</label><input class="field" data-key="fileNameTemplate" placeholder="留空 = 使用对话标题；可用 {title} {date} {platform}" value="">
+      <label class="field-label">资源目录名称</label><input class="field" data-key="assetDirectory" placeholder="assets" value="assets">
+      <div class="sect">MARKDOWN / MARKDOWN 规则</div>
+      <div class="settings-list">
+        <label class="setting-row"><span><b>保留 LaTeX 源码</b><small>保留 $...$ 与 $$...$$，不转换为图片</small></span><input type="checkbox" data-key="latexSource" checked></label>
+        <label class="setting-row"><span><b>保留代码语言标记</b><small>保留 Bash、Python 等语言名称和原始缩进</small></span><input type="checkbox" data-key="codeLanguage" checked></label>
+        <label class="setting-row"><span><b>引用使用脚注形式</b><small>正文显示简洁脚注，来源详情按需查看</small></span><input type="checkbox" data-key="citationFootnotes" checked></label>
+        <label class="setting-row"><span><b>保留原始消息顺序</b><small>始终开启：不按消息类型重新排序</small></span><input type="checkbox" checked disabled></label>
+        <label class="setting-row"><span><b>降级回复中的标题</b><small>AI 回复里的标题统一放在「## ChatGPT」之下（### 起），避免大纲混乱</small></span><input type="checkbox" data-key="demoteHeadings"></label>
+        <label class="setting-row"><span><b>用户提问使用红色一级标题</b><small>把每条用户提问渲染为醒目的 # 标题，便于在大纲中定位</small></span><input type="checkbox" data-key="questionHeading"></label>
+        <label class="setting-row"><span><b>用户反馈使用 Callout</b><small>命令输出、报错等“反馈”内容包装为 Obsidian Callout</small></span><input type="checkbox" data-key="feedbackCallout"></label>
+      </div>
+      <div class="sect">ARCHIVE PREVIEW / 目录预览</div>
+      <button class="preview-toggle" id="treeToggle"><span>⌘　查看文件结构预览（可选）</span><strong id="treeArrow">＋</strong></button>
+      <div class="tree hidden" id="tree"></div>
+    </section>
+    <section class="setting-pane hidden" id="setting-theme">
+      <div class="settings-intro"><div class="panel-kicker">COLOR THEMES / APPEARANCE</div><h2>选择界面氛围</h2><p>即时切换主题。配色只影响界面，不会改变导出的文件。</p></div>
+      <div class="theme-grid v6-theme-grid">
+        <button class="theme-option" data-theme="sakura"><span class="theme-preview sakura"><i></i><i></i><i></i></span><b>夜樱霓虹</b><small>Neon Sakura</small></button>
+        <button class="theme-option" data-theme="daylight"><span class="theme-preview daylight"><i></i><i></i><i></i></span><b>清透白昼</b><small>Clear Daylight</small></button>
+        <button class="theme-option" data-theme="matcha"><span class="theme-preview matcha"><i></i><i></i><i></i></span><b>抹茶物语</b><small>Matcha Story</small></button>
+        <button class="theme-option" data-theme="peach"><span class="theme-preview peach"><i></i><i></i><i></i></span><b>蜜桃汽水</b><small>Peach Soda</small></button>
+        <button class="theme-option" data-theme="lavender"><span class="theme-preview lavender"><i></i><i></i><i></i></span><b>紫藤梦境</b><small>Wisteria</small></button>
+        <button class="theme-option" data-theme="ocean"><span class="theme-preview ocean"><i></i><i></i><i></i></span><b>深海来信</b><small>Deep Ocean</small></button>
+        <button class="theme-option" data-theme="sunset"><span class="theme-preview sunset"><i></i><i></i><i></i></span><b>暮色放映</b><small>Afterglow</small></button>
+        <button class="theme-option" data-theme="mono"><span class="theme-preview mono"><i></i><i></i><i></i></span><b>墨色留白</b><small>Ink & Paper</small></button>
+      </div>
+    </section>
+  </div>
+  <footer class="settings-footer"><span>更改会自动保存在本地浏览器</span><div class="footer-actions"><button class="btn ghost" id="diagBtn" title="只含版本、页面布局和各类计数，不含对话正文">诊断报告</button><button class="btn primary" id="settingsOkay">完成</button></div></footer>
+</section>
+
+<div class="tk-toast hidden" id="toast" role="status"></div>

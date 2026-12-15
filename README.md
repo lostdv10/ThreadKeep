@@ -70,7 +70,9 @@
 | `background.js` | 右键菜单、工具栏图标、跨域抓取图片/附件（可取消） |
 | `settings.js` | 设置默认值、校验、存储 |
 | `collector.js` / `markdown.js` / `resources.js` / `exporter.js` | 采集、转换、资源、打包（沿用旧逻辑） |
-| `ui-assets.js` | 界面样式与结构（由 UI Concept 06 生成，已适配 Shadow DOM） |
+| `ui-source/panel.css`、`ui-source/panel.html` | 可编辑的界面样式与结构 |
+| `build_ui.py` | 在项目目录运行 `python build_ui.py`，重新生成 `ui-assets.js` |
+| `ui-assets.js` | 扩展加载的界面模板，由上述源文件生成 |
 | `ui.js` | 界面控制（窗口、进度、设置控件） |
 | `content.js` | 把界面与逻辑连接起来 |
 

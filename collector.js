@@ -6,8 +6,8 @@
   'use strict';
   // platform：当前站点；isVisibleImage：判断图片是否有效（用于过滤头像等）
   function createCollector(platform, isVisibleImage) {
-  // 判断元素对应的消息角色（'user' / 'assistant' / null），按可靠性从高到低依次尝试多种 DOM 标记
-  function roleOf(el) {
+  // 判断元素对应的消息角色（'user' / 'assistant' / null），同一节点可命中多个标记，以下从上到下取第一个有效角色
+  function getChatGPTRole(el) {
     // 方式 1：旧版标记 data-message-author-role
     const roleNode = el.matches?.('[data-message-author-role]') ? el : el.querySelector?.('[data-message-author-role]');
     const role = roleNode?.getAttribute('data-message-author-role');
@@ -29,7 +29,7 @@
     return null;
   }
   // 在消息容器中定位“正文节点”：按候选选择器依次尝试，找到有文本或含图片/代码/表格的即返回，否则返回自身
-  function findBody(el) {
+  function findChatGPTMessageBody(el) {
     const selectors = [
       '[data-message-content]', '.markdown', '.prose', '[class*="markdown"]',
       '.whitespace-pre-wrap', '[data-testid*="message-content"]',
@@ -42,8 +42,23 @@
     return el;
   }
 
+  // 滚动到底部，并等待“底部内容真正加载稳定”后才返回。
+  async function settleAtBottom({ scrollToBottom, signature, onTick = () => {}, timeout = 6000, interval = 250, stableRounds = 3 }) {
+    const started = Date.now();
+    let last = null, stable = 0;
+    while (Date.now() - started < timeout) {
+      scrollToBottom();
+      await new Promise(resolve => setTimeout(resolve, interval));
+      const current = signature();
+      if (current === last) { if (++stable >= stableRounds) return true; }
+      else { stable = 0; last = current; }
+      onTick();
+    }
+    return false;
+  }
+
   // DeepSeek / Claude 采集当前已渲染的消息，返回 [{role, body, text}]
-  function collectPlatformMessages() {
+  function collectDeepSeekOrClaudeMessages() {
     const out = [], seen = new Set();
     // 添加一条消息：去重，并处理嵌套容器（保留最外层，丢弃被包含的内层），文本为空则忽略
     const add = (role, body) => {
@@ -105,7 +120,7 @@
   }
 
   // 查找 DeepSeek / Claude 的滚动容器：先试虚拟列表，再从首条消息向上找最多 14 层可滚动祖先，最后退回页面根滚动元素
-  function findPlatformScrollContainer() {
+  function findDeepSeekOrClaudeScroller() {
     if (platform === 'deepseek') {
       const list = document.querySelector('.ds-virtual-list');
       if (list && list.scrollHeight > list.clientHeight + 40) return list;
@@ -121,32 +136,10 @@
     return root && root.scrollHeight > root.clientHeight + 40 ? root : null;
   }
 
-  // ThreadKeep 新增：滚动到底部，并等待“底部内容真正加载稳定”后才返回。
-  // 背景：刚滚到底时页面（尤其是 ChatGPT 的虚拟列表）往往还没渲染完，立刻抓取会漏掉最新的几条消息，
-  // 而且 scrollHeight 在渲染完成后还会变化，所以不能只滚一次、等固定时间。
-  // 做法：反复滚到最底，每隔 interval 毫秒取一次“签名”（高度 + 消息数 + 最后一条消息长度），
-  // 连续 stableRounds 次不变（默认 250ms × 3，加上首次取样共约 1 秒无变化）才认为稳定；
-  // 超过 timeout 仍在变化（例如 AI 还在生成回复）则放弃等待。底部加载更慢的页面可调大 interval / stableRounds。
-  //   scrollToBottom：把滚动位置设为最底；signature：返回当前状态签名；onTick：每轮回调（可在其中抛错以取消）
-  // 返回 true=已稳定，false=超时仍在变化。
-  async function settleAtBottom({ scrollToBottom, signature, onTick = () => {}, timeout = 6000, interval = 250, stableRounds = 3 }) {
-    const started = Date.now();
-    let last = null, stable = 0;
-    while (Date.now() - started < timeout) {
-      scrollToBottom();
-      await new Promise(resolve => setTimeout(resolve, interval));
-      const current = signature();
-      if (current === last) { if (++stable >= stableRounds) return true; }
-      else { stable = 0; last = current; }
-      onTick();
-    }
-    return false;
-  }
-
   // DeepSeek / Claude 历史遍历：从顶部向下逐屏滚动，每屏采集一次，合并虚拟列表中分批渲染的消息。
   // 返回 {messages, scanned(扫描轮数), complete(是否到达底部)}
-  async function collectPlatformMessagesAcrossHistory(onProgress = () => {}) {
-    const scroller = findPlatformScrollContainer();
+  async function collectDeepSeekOrClaudeHistory(onProgress = () => {}) {
+    const scroller = findDeepSeekOrClaudeScroller();
     const rootScroller = scroller === document.scrollingElement || scroller === document.documentElement || scroller === document.body;
     // 记住原滚动位置，结束后恢复（finally 中还原）
     const originalTop = rootScroller ? (window.scrollY || scroller?.scrollTop || 0) : (scroller?.scrollTop || 0);
@@ -160,7 +153,7 @@
     const getMax = () => !scroller ? 0 : Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     // 采集当前视口：给每条消息生成唯一键（优先用行的稳定编号，否则用 角色+文本+出现次序），已存在的不重复保存；保存克隆节点以免被虚拟列表回收
     const collectViewport = () => {
-      const current = collectPlatformMessages();
+      const current = collectDeepSeekOrClaudeMessages();
       const occurrences = new Map();
       for (const message of current) {
         const row = platform === 'deepseek'
@@ -177,7 +170,7 @@
       }
     };
     // 找不到滚动容器：只采集当前已渲染内容，标记为不完整
-    if (!scroller) return { messages: collectPlatformMessages(), scanned: 0, complete: false };
+    if (!scroller) return { messages: collectDeepSeekOrClaudeMessages(), scanned: 0, complete: false };
     try {
       // 先回到顶部，等待内容渲染
       setTop(0);
@@ -193,7 +186,7 @@
           // 若等待期间内容变长、已不在底部，则继续往下扫（循环有 300 轮上限，不会死循环）
           bottomSettled = await settleAtBottom({
             scrollToBottom: () => setTop(getMax()),
-            signature: () => { const live = collectPlatformMessages(); const last = live[live.length - 1]; return `${scroller.scrollHeight}|${live.length}|${last ? last.text.length : 0}`; },
+            signature: () => { const live = collectDeepSeekOrClaudeMessages(); const last = live[live.length - 1]; return `${scroller.scrollHeight}|${live.length}|${last ? last.text.length : 0}`; },
             onTick: () => onProgress({ passes, messages: collected.size, phase: 'bottom' })
           });
           collectViewport();
@@ -214,9 +207,8 @@
     return { messages: Array.from(collected.values()), scanned: passes, complete: reachedBottom, bottomSettled };
   }
 
-  // ChatGPT 采集当前已渲染消息（其他平台直接转调 collectPlatformMessages）
-  function collectMessages() {
-    if (platform !== 'chatgpt') return collectPlatformMessages();
+  // ChatGPT 采集当前已渲染消息（仅扫描当前 DOM）
+  function collectChatGPTMessages() {
     const out = [], seenNodes = new Set();
 
     // 新版 ChatGPT：时间线是虚拟化的，旧选择器可能一无所获。
@@ -242,7 +234,7 @@
         return pos & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : pos & Node.DOCUMENT_POSITION_PRECEDING ? 1 : 0;
       });
       for (const item of newCandidates) {
-        const body = item.role === 'user' ? item.node : findBody(item.node);
+        const body = item.role === 'user' ? item.node : findChatGPTMessageBody(item.node);
         if (!body || seenNodes.has(body)) continue;
         seenNodes.add(body);
         const text = (body.innerText || body.textContent || '').trim();
@@ -260,12 +252,12 @@
       const roleNodes = Array.from(document.querySelectorAll('[data-message-author-role="user"], [data-message-author-role="assistant"]'));
       const candidates = turnNodes.length ? turnNodes : roleNodes;
       for (const el of candidates) {
-        const role = roleOf(el);
+        const role = getChatGPTRole(el);
         if (!role) continue;
-        let body = findBody(el);
+        let body = findChatGPTMessageBody(el);
         if (body === el && !el.matches('[data-message-author-role]')) {
           const specific = el.querySelector('[data-message-author-role]');
-          if (specific) body = findBody(specific);
+          if (specific) body = findChatGPTMessageBody(specific);
         }
         if (seenNodes.has(body)) continue;
         seenNodes.add(body);
@@ -276,12 +268,12 @@
       // 再兜底：直接按 author-role 节点逐个收集
       if (!out.length && roleNodes.length) {
         for (const el of roleNodes) {
-          const body = findBody(el);
+          const body = findChatGPTMessageBody(el);
           if (seenNodes.has(body)) continue;
           seenNodes.add(body);
           const images = Array.from(body.querySelectorAll?.('img') || []).filter(isVisibleImage);
           const text = (body.innerText || body.textContent || '').trim();
-          if (text || images.length) out.push({ role: roleOf(el), body, text });
+          if (text || images.length) out.push({ role: getChatGPTRole(el), body, text });
         }
       }
     }
@@ -291,168 +283,104 @@
   // 简单的延时辅助
   const waitForTimeline = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-  // 从时间线节点向上查找真正可滚动的祖先；找不到则退回页面根滚动元素或时间线自身
-  function findTimelineScroller(timeline) {
+  // ChatGPT 从时间线节点向上查找真正可滚动的祖先；找不到则退回页面根滚动元素或时间线自身
+  function findChatGPTScroller(timeline) {
     for (let node = timeline; node && node !== document.body; node = node.parentElement) {
       const style = getComputedStyle(node);
       const overflow = `${style.overflowY} ${style.overflow}`;
       if (/(auto|scroll)/i.test(overflow) && node.scrollHeight > node.clientHeight + 80) return node;
     }
     const root = document.scrollingElement;
-    return root && root.scrollHeight > root.clientHeight + 80 ? root : timeline;
+    if (root && root.scrollHeight > root.clientHeight + 80) return root;
+    return timeline;
   }
 
-  // ChatGPT 历史遍历：从底部向上逐屏滚动并抓取快照，随后用“相邻关系 + 拓扑排序”还原消息顺序。
-  // 返回 {messages, scanned, complete, orderConflicts(顺序冲突数)}
-  async function collectMessagesAcrossHistory(onProgress = () => {}) {
-    const timeline = document.querySelector('[data-app-action-timeline-scroll][role="region"]') || document.querySelector('main');
-    if (!timeline) return { messages: collectMessages(), scanned: 1, complete: false, orderConflicts: 0 };
+  function buildChatGPTMessageSnapshot(message, occurrences, scroller, scrollerRect) {
+    // 克隆后将脱离页面，先保存每张图实际加载的地址和显示尺寸。
+    const clone = message.body.cloneNode(true);
+    const originals = Array.from(message.body.querySelectorAll('img'));
+    const clones = Array.from(clone.querySelectorAll('img'));
+    clones.forEach((img, index) => {
+      const original = originals[index];
+      const src = original?.currentSrc || original?.getAttribute('src') || img.getAttribute('src');
+      if (src) img.setAttribute('src', src);
+      if (original) {
+        const rect = original.getBoundingClientRect();
+        if (rect.width > 0) img.setAttribute('width', String(Math.round(rect.width)));
+        if (rect.height > 0) img.setAttribute('height', String(Math.round(rect.height)));
+      }
+      img.removeAttribute('srcset'); img.removeAttribute('sizes');
+    });
 
-    const scroller = findTimelineScroller(timeline);
-    const originalTop = scroller.scrollTop;
-    const originalBehavior = scroller.style.scrollBehavior;
-    // snapshots：消息键 -> 快照；edges：消息键 -> 在同一屏中紧随其后的消息键集合（顺序约束）
-    const snapshots = new Map();
-    const edges = new Map();
-    const maxPasses = 240;
-    let previousTop = Number.NaN;
-    let stagnant = 0;
-    let scanned = 0;
-    let reachedTop = false;
-    let topStable = 0;
-    let bottomSettled = false;   // ThreadKeep 新增：底部内容是否已确认加载稳定
-    let repaired = 0;   // 修复【问题 3】：补采成功的条数
+    // 取正文和距底部的位置，供消息匹配与排序使用。
+    const text = (clone.innerText || clone.textContent || '').trim();
+    const imageKeys = clones.map(x => x.getAttribute('src') || '').join('|');
+    const rect = message.body.getBoundingClientRect();
+    const bottomOrder = scroller.scrollHeight - (scroller.scrollTop + rect.top - scrollerRect.top);
+    // 优先使用站点标识。\u0000 是内部键各字段之间的空字符分隔符。
+    const identityNode = message.body.closest('[data-message-id], [data-testid^="conversation-turn-"], [data-content-search-unit-key]');
+    const identity = identityNode?.getAttribute('data-message-id') || identityNode?.getAttribute('data-content-search-unit-key') || identityNode?.getAttribute('data-testid') || '';
+    let key;
+    if (identity) key = `${message.role}\u0000${identity}`;
+    else {
+      const fingerprint = `${message.role}\u0000${text}\u0000${imageKeys}`;
+      const occurrence = occurrences.get(fingerprint) || 0;
+      occurrences.set(fingerprint, occurrence + 1);
+      key = `${fingerprint}\u0000${Math.round(bottomOrder / 16)}\u0000${occurrence}`;
+    }
+    return { key, clone, text, bottomOrder, role: message.role, liveText: message.text };
+  }
 
-    // 抓取当前视口：克隆消息节点、固化图片真实地址/尺寸（因为克隆后脱离页面），并生成稳定键，同时记录相邻顺序
-    // ThreadKeep 修复【问题 3】：把「克隆 + 取唯一键」抽出来，补采时能复用同一套键
-    const describe = (message, occurrences, scrollerRect) => {
-      const clone = message.body.cloneNode(true);
-      const originals = Array.from(message.body.querySelectorAll('img'));
-      const clones = Array.from(clone.querySelectorAll('img'));
-      clones.forEach((img, index) => {
-        const original = originals[index];
-        const src = original?.currentSrc || original?.getAttribute('src') || img.getAttribute('src');
-        if (src) img.setAttribute('src', src);
-        if (original) {
-          const rect = original.getBoundingClientRect();
-          if (rect.width > 0) img.setAttribute('width', String(Math.round(rect.width)));
-          if (rect.height > 0) img.setAttribute('height', String(Math.round(rect.height)));
-        }
-        img.removeAttribute('srcset'); img.removeAttribute('sizes');
+  function hasMediaOrLink(body) {
+    return body.querySelector('img[src], svg, video, audio, canvas, iframe, a[href]');
+  }
+
+  function captureChatGPTViewport(scroller, scan) {
+    const { snapshots, edges, retryCounts } = scan;
+    const pendingMessageKeys = [];
+    const windowKeys = [];
+    const occurrences = new Map();
+    const scrollerRect = scroller.getBoundingClientRect();
+    for (const message of collectChatGPTMessages()) {
+      const info = buildChatGPTMessageSnapshot(message, occurrences, scroller, scrollerRect);
+      const { key } = info;
+      if (!snapshots.has(key)) snapshots.set(key, {
+        role: info.role, body: info.clone, text: info.text, liveText: info.liveText,
+        bottomOrder: info.bottomOrder, firstSeen: snapshots.size
       });
-      const text = (clone.innerText || clone.textContent || '').trim();
-      const imageKeys = clones.map(x => x.getAttribute('src') || '').join('|');
-      const rect = message.body.getBoundingClientRect();
-      const bottomOrder = scroller.scrollHeight - (scroller.scrollTop + rect.top - scrollerRect.top);
-      const identityNode = message.body.closest('[data-message-id], [data-testid^="conversation-turn-"], [data-content-search-unit-key]');
-      const identity = identityNode?.getAttribute('data-message-id') || identityNode?.getAttribute('data-content-search-unit-key') || identityNode?.getAttribute('data-testid') || '';
-      let key;
-      if (identity) key = `${message.role}\u0000${identity}`;
-      else {
-        const fingerprint = `${message.role}\u0000${text}\u0000${imageKeys}`;
-        const occurrence = occurrences.get(fingerprint) || 0;
-        occurrences.set(fingerprint, occurrence + 1);
-        key = `${fingerprint}\u0000${Math.round(bottomOrder / 16)}\u0000${occurrence}`;
+      const snap = snapshots.get(key);
+      if (!snap.text && !hasMediaOrLink(snap.body)) {
+        if (info.text || hasMediaOrLink(info.clone)) {
+          Object.assign(snap, { body: info.clone, text: info.text, liveText: info.liveText });
+          scan.repaired++;
+        } else if ((retryCounts.get(key) || 0) < 5) pendingMessageKeys.push(key);
       }
-      // top：这条消息被抓到时滚动条的位置，补采时要回到这里
-      return { key, clone, text, bottomOrder, role: message.role, liveText: message.text, top: scroller.scrollTop };
-    };
-    const capture = () => {
-      const windowKeys = [];
-      const occurrences = new Map();
-      const scrollerRect = scroller.getBoundingClientRect();
-      for (const message of collectMessages()) {
-        const info = describe(message, occurrences, scrollerRect);
-        const { key } = info;
-        if (!snapshots.has(key)) snapshots.set(key, {
-          role: info.role, body: info.clone, text: info.text, liveText: info.liveText,
-          bottomOrder: info.bottomOrder, top: info.top, firstSeen: snapshots.size
-        });
-        if (!edges.has(key)) edges.set(key, new Set());
-        windowKeys.push(key);
-      }
-      for (let i = 1; i < windowKeys.length; i++) {
-        const before = windowKeys[i - 1], after = windowKeys[i];
-        if (before !== after) {
-          if (!edges.has(before)) edges.set(before, new Set());
-          edges.get(before).add(after);
-        }
-      }
-    };
-
-    try {
-      // 关闭平滑滚动，保证 scrollTop 立即生效；先跳到底部再向上扫描
-      scroller.style.scrollBehavior = 'auto';
-      // ThreadKeep 修改：原来是“滚到底 -> 固定等 250ms -> 抓取”，刚滚到底时页面常常还没渲染完，会漏掉最新消息。
-      // 现在改为反复滚到底，等高度、消息数、最后一条消息都稳定后才抓取第一屏。
-      bottomSettled = await settleAtBottom({
-        scrollToBottom: () => { scroller.scrollTop = scroller.scrollHeight; },
-        signature: () => { const live = collectMessages(); const last = live[live.length - 1]; return `${scroller.scrollHeight}|${live.length}|${last ? last.text.length : 0}`; },
-        onTick: () => onProgress({ passes: 0, messages: snapshots.size, phase: 'bottom' })
-      });
-      capture();
-      // 每轮向上滚动约 72% 视口高度并抓取；到达顶部后再等待一会儿，看是否还会加载更早历史
-      for (let pass = 0; pass < maxPasses; pass++) {
-        const before = scroller.scrollTop;
-        const step = Math.max(240, Math.floor((scroller.clientHeight || window.innerHeight || 800) * 0.72));
-        scroller.scrollTop = Math.max(0, before - step);
-        await waitForTimeline(180);
-        capture();
-        scanned++;
-        const now = scroller.scrollTop;
-        onProgress({ passes: scanned, messages: snapshots.size });
-        if (now <= 0) {
-          const oldHeight = scroller.scrollHeight;
-          const oldCount = snapshots.size;
-          await waitForTimeline(400);
-          capture();
-          if (scroller.scrollTop > 0 || scroller.scrollHeight > oldHeight + 20 || snapshots.size > oldCount) {
-            stagnant = 0;
-            topStable = 0;
-            previousTop = scroller.scrollTop;
-            continue;
-          }
-          // 顶部连续 3 次无新增内容才认为真正到达对话起点
-          topStable++;
-          if (topStable >= 3) { reachedTop = true; break; }
-          continue;
-        }
-        if (now === before || now === previousTop) stagnant++;
-        else stagnant = 0;
-        // 滚动位置连续 3 次没变化则放弃（避免死循环）
-        if (stagnant >= 3) break;
-        previousTop = now;
-      }
-      // ThreadKeep 修复【问题 3】：补采轮。向上扫时新进视口的消息常常只有骨架，
-      // 回到它第一次出现的位置等它真正渲染出文字，最多约 2 秒；仍为空的才保留占位提示。
-      for (const [key, snap] of Array.from(snapshots.entries())) {
-        if ((snap.text || '').trim() || typeof snap.top !== 'number') continue;
-        scroller.scrollTop = snap.top;
-        for (let attempt = 0; attempt < 8; attempt++) {
-          await waitForTimeline(attempt ? 250 : 150);
-          const occurrences = new Map();
-          const scrollerRect = scroller.getBoundingClientRect();
-          let filled = null;
-          for (const message of collectMessages()) {
-            const info = describe(message, occurrences, scrollerRect);
-            if (info.key === key && (info.text || '').trim()) { filled = info; break; }
-          }
-          if (!filled) continue;
-          snapshots.set(key, { ...snap, body: filled.clone, text: filled.text, liveText: filled.liveText, repaired: true });
-          repaired++;
-          break;
-        }
-      }
-    } finally {
-      // 恢复原滚动位置和滚动行为
-      scroller.scrollTop = originalTop;
-      scroller.style.scrollBehavior = originalBehavior;
+      if (!edges.has(key)) edges.set(key, new Set());
+      windowKeys.push(key);
     }
 
-    // 稳定的拓扑排序：用各视口实际显示的 DOM 顺序作为约束；离底部距离仅用于打破没有重叠的切片之间的并列
-    // Stable topological ordering: every viewport contributes the actual DOM
-    // order it displayed. Distance-from-bottom is only a tie-breaker for slices
-    // that never overlapped; it is not used to reorder connected messages.
+    // 同屏看到 A、B、C 时，记下 A 在 B 前、B 在 C 前。
+    for (let i = 1; i < windowKeys.length; i++) {
+      const before = windowKeys[i - 1], after = windowKeys[i];
+      if (before !== after) {
+        edges.get(before).add(after);
+      }
+    }
+    return pendingMessageKeys;
+  }
+
+  async function readChatGPTViewportWithRetries(scroller, scan) {
+    const { retryCounts } = scan;
+    let pendingMessageKeys = captureChatGPTViewport(scroller, scan);
+    while (pendingMessageKeys.length) {
+      for (const key of pendingMessageKeys) retryCounts.set(key, (retryCounts.get(key) || 0) + 1);
+      await waitForTimeline(300);
+      pendingMessageKeys = captureChatGPTViewport(scroller, scan);
+    }
+  }
+
+  // 排序单位是整条消息快照，正文中的段落和图片随消息一起移动。
+  function orderChatGPTMessages(snapshots, edges) {
     // 计算入度（有多少消息必须排在它前面）
     const indegree = new Map();
     for (const key of snapshots.keys()) indegree.set(key, 0);
@@ -492,11 +420,97 @@
       const { role, body, text, liveText } = snapshots.get(key);
       return { role, body, text, liveText };
     });
-    return { messages, scanned, complete: reachedTop && scanned < maxPasses, orderConflicts, bottomSettled, repaired };
+    return { messages, orderConflicts };
   }
 
-    // 对外暴露的方法
-    return { roleOf, findBody, collectPlatformMessages, findPlatformScrollContainer, collectPlatformMessagesAcrossHistory, collectMessages, findTimelineScroller, collectMessagesAcrossHistory };
+  // ChatGPT 历史遍历：从底部向上逐屏滚动并抓取快照，随后用“相邻关系 + 拓扑排序”还原消息顺序。
+  // 返回 {messages, scanned, complete, orderConflicts(顺序冲突数)}
+  async function collectChatGPTHistory(onProgress = () => {}) {
+    const timeline = document.querySelector('[data-app-action-timeline-scroll][role="region"]') || document.querySelector('main');
+    if (!timeline) return { messages: collectChatGPTMessages(), scanned: 1, complete: false, orderConflicts: 0 };
+
+    const scroller = findChatGPTScroller(timeline);
+    const originalTop = scroller.scrollTop;
+    // 暂存页面设置，采集结束后恢复原来的平滑滚动行为。
+    const originalBehavior = scroller.style.scrollBehavior;
+    // snapshots：消息键 -> 快照；edges：消息键 -> 在同一屏中紧随其后的消息键集合（顺序约束）
+    const snapshots = new Map();
+    const edges = new Map();
+    const maxPasses = 240;
+    let previousTop = Number.NaN;
+    let stagnant = 0;
+    let scanned = 0;
+    let reachedTop = false;
+    let topStable = 0;
+    let bottomSettled = false;   // ThreadKeep 新增：底部内容是否已确认加载稳定
+    // retryCounts 按消息键跨轮计数；repaired 统计成功恢复的条数。
+    const scan = { snapshots, edges, retryCounts: new Map(), repaired: 0 };
+
+    try {
+      // 关闭平滑滚动，保证 scrollTop 立即生效；先跳到底部再向上扫描
+      scroller.style.scrollBehavior = 'auto';
+      // ThreadKeep 修改：原来是“滚到底 -> 固定等 250ms -> 抓取”，刚滚到底时页面常常还没渲染完，会漏掉最新消息。
+      // 现在改为反复滚到底，等高度、消息数、最后一条消息都稳定后才抓取第一屏。
+      bottomSettled = await settleAtBottom({
+        scrollToBottom: () => { scroller.scrollTop = scroller.scrollHeight; },
+        signature: () => { const live = collectChatGPTMessages(); const last = live[live.length - 1]; return `${scroller.scrollHeight}|${live.length}|${last ? last.text.length : 0}`; },
+        onTick: () => onProgress({ passes: 0, messages: snapshots.size, phase: 'bottom' })
+      });
+      await readChatGPTViewportWithRetries(scroller, scan);
+      // 每轮向上滚动约 72% 视口高度并抓取；到达顶部后再等待一会儿，看是否还会加载更早历史
+      for (let pass = 0; pass < maxPasses; pass++) {
+        const before = scroller.scrollTop;
+        const step = Math.max(240, Math.floor((scroller.clientHeight || window.innerHeight || 800) * 0.72));
+        scroller.scrollTop = Math.max(0, before - step);
+        await waitForTimeline(300);
+        await readChatGPTViewportWithRetries(scroller, scan);
+        scanned++;
+        const now = scroller.scrollTop;
+        onProgress({ passes: scanned, messages: snapshots.size });
+        if (now <= 0) {
+          const oldHeight = scroller.scrollHeight;
+          const oldCount = snapshots.size;
+          await waitForTimeline(600);
+          await readChatGPTViewportWithRetries(scroller, scan);
+          if (scroller.scrollTop > 0 || scroller.scrollHeight > oldHeight + 20 || snapshots.size > oldCount) {
+            stagnant = 0;
+            topStable = 0;
+            previousTop = scroller.scrollTop;
+            continue;
+          }
+          // 顶部连续 3 次无新增内容才认为真正到达对话起点
+          topStable++;
+          if (topStable >= 3) { reachedTop = true; break; }
+          continue;
+        }
+        if (now === before || now === previousTop) stagnant++;
+        else stagnant = 0;
+        // 滚动位置连续 3 次没变化则放弃（避免死循环）
+        if (stagnant >= 3) break;
+        previousTop = now;
+      }
+    } finally {
+      // 恢复原滚动位置和滚动行为
+      scroller.scrollTop = originalTop;
+      scroller.style.scrollBehavior = originalBehavior;
+    }
+
+    const { messages, orderConflicts } = orderChatGPTMessages(snapshots, edges);
+    return { messages, scanned, complete: reachedTop && scanned < maxPasses, orderConflicts, bottomSettled, repaired: scan.repaired };
+  }
+
+    // 页面读取和缓存检查使用当前平台的采集器。
+    const collectMessages = platform === 'chatgpt' ? collectChatGPTMessages : collectDeepSeekOrClaudeMessages;
+    return {
+      collectMessages,
+      roleOf: getChatGPTRole,
+      findBody: findChatGPTMessageBody,
+      findTimelineScroller: findChatGPTScroller,
+      collectPlatformMessagesAcrossHistory: collectDeepSeekOrClaudeHistory,
+      collectPlatformMessages: collectDeepSeekOrClaudeMessages,
+      findPlatformScrollContainer: findDeepSeekOrClaudeScroller,
+      collectMessagesAcrossHistory: collectChatGPTHistory,
+    };
   }
   // 平台由 content.js 在识别站点后传入
   // Platform is supplied by content.js after host detection.

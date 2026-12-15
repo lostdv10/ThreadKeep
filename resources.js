@@ -3,12 +3,14 @@
 /* Multi AI Exporter resource helpers. */
 (() => {
   'use strict';
+  // ── 图片识别与分类 ──
   // 判断是否为“有意义的图片”：排除头像/logo/图标；要求有地址，且渲染或自然尺寸大于 24px（或带 data-testid）
   const isVisibleImage = img => {
     const alt = (img.getAttribute('alt') || '').toLowerCase();
     const src = img.currentSrc || img.getAttribute('src') || '';
     if (!src || /avatar|profile|logo|icon/i.test(alt)) return false;
     const rect = img.getBoundingClientRect();
+    // 优先使用快照保存的显示尺寸，再取图片原始尺寸；都不可用时按 0 处理。
     const width = Number(img.getAttribute('width')) || img.naturalWidth || 0;
     const height = Number(img.getAttribute('height')) || img.naturalHeight || 0;
     return rect.width > 24 && rect.height > 24 || width > 24 && height > 24 || img.hasAttribute('data-testid');
@@ -46,10 +48,11 @@
     return { type: 'referenced', label: '引用/嵌入' };
   }
 
+  // ── 图片数据解码与下载 ──
   // 把 base64 data URL 解析为 {mime, bytes(Uint8Array)}；格式不对则抛错
   // ThreadKeep 修复【问题 6】：原来只认 base64，内联 SVG 那种百分号编码的 data: URL 会报「无效图片数据」
   function dataUrlBytes(dataUrl) {
-    const match = /^data:([^;,]*)(;base64)?,([\s\S]*)$/.exec(String(dataUrl || ''));
+    const match = /^data:([^;,]*)(?:;[^;,=]+=[^;,]*)*(;base64)?,([\s\S]*)$/i.exec(String(dataUrl || ''));
     if (!match) throw new Error('无效图片数据');
     const mime = match[1] || 'application/octet-stream';
     if (match[2]) {
@@ -78,6 +81,7 @@
     }
     return await chrome.runtime.sendMessage({ type: 'CGPT_EXPORT_FETCH_IMAGE', url: src, taskId });
   }
+  // ── 附件发现、下载和文件名处理 ──
   // 清洗附件文件名：取首行、去路径、替换非法字符、去末尾点/空格、限制 100 字符
   const safeAttachmentName = value => (String(value || 'attachment').split(/[\r\n]/)[0].trim().split(/[\\/]/).pop().replace(/[\\/:*?\"<>|]/g, '_').replace(/[. ]+$/g, '').slice(0, 100) || 'attachment');
   // 获取附件数据：blob: 在页面内读取（限制 25MB 并解析文件名）；其他地址交给后台脚本抓取
@@ -119,6 +123,7 @@
     });
   }
 
+  // ── 文件类型识别 ──
   // MIME -> 扩展名映射表，未知返回空串
   function extensionFromMime(mime) {
     const map = {
@@ -155,6 +160,7 @@
     return '';
   }
 
+  // ── 消息资源统计 ──
   // 统计各类图片数量（按 类型+地址 去重），用于诊断报告
   function imageCounts(messages) {
     const counts = { 'user-uploaded': 0, 'assistant-generated': 0, referenced: 0 };
