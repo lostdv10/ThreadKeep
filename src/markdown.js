@@ -216,7 +216,7 @@
     return `<span style="background:${c.bg};color:${c.fg};border-radius:4px;padding:0 5px;white-space:nowrap">${safe}</span>`;
   }
 
-  function inlineBadge(node) {
+  function inlineBadge(node, standard) {
     const favicon = node.querySelector('img');
     const texts = Array.from(node.querySelectorAll('[data-d-component="text"]')).map(t => t.textContent.trim()).filter(Boolean);
     if (favicon) {
@@ -227,6 +227,7 @@
       return `〔${name}${texts.length > 1 ? ' ' + texts.slice(1).join('') : ''}${domain && domain !== name ? ' · ' + domain : ''}〕`;
     }
     const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+    if (standard) return escapeInlineText(text);
     const color = node.getAttribute('data-color') || node.querySelector('[data-color]')?.getAttribute('data-color') || '';
     return text ? badgeHtml(text, color) : '';
   }
@@ -284,7 +285,7 @@
     const text = (node.textContent || '').trim();
     if (!text && node.querySelector('svg') && !node.querySelector('img')) return null;
     if (comp === 'divider') return [''];
-    if (isBadge(node)) { const badge = inlineBadge(node); return badge ? [badge] : []; }
+    if (isBadge(node)) { const badge = inlineBadge(node, ctx.standard); return badge ? [badge] : []; }
     // 选项（测验）：- ○ 文字（选中为 ●）
     if (comp === 'radio') {
       const control = node.querySelector('[role="radio"], [role="checkbox"]');
@@ -311,7 +312,7 @@
     if (node.hasAttribute('data-d-image-frame')) {
       // 去掉图片来源注释（缩略图都是“引用或嵌入”）；alt 里的 | 会和 Obsidian 的 ![alt|宽度] 写法混淆，换成 -
       let line = markdownChildren(node, imageMap, ctx).replace(/<!--[\s\S]*?-->/g, '').replace(/\s+/g, ' ').trim();
-      const width = (/max-width:\s*(\d+)px/.exec(node.getAttribute('style') || '') || [])[1];
+      const width = !ctx.standard && (/max-width:\s*(\d+)px/.exec(node.getAttribute('style') || '') || [])[1];
       line = line.replace(/!\[([^\]]*)\]\(/g, (m, alt) => `![${alt.replace(/\s*\|\s*/g, ' - ')}${width ? '|' + width : ''}](`);
       return line ? [line] : [];
     }
@@ -385,6 +386,23 @@
     const plain = x => x !== undefined && x !== '' && !/^(\||- |\d+\. |`{3,}|~{3,}|#|> )/.test(x);
     // 修复【问题 1】：不含表格/列表/围栏/图片的纯文本卡片，一律居中，不设开关
     const simple = shaped.every(l => l === '' || (plain(l) && !/!\[[^\]]*\]\(/.test(l)));
+    // 标准模式直接输出卡片的段落与表格，避免依赖 Callout 解析。
+    if (ctx.standard) {
+      const blocks = [];
+      let inTable = false;
+      let fence = null;
+      for (const line of shaped) {
+        const marker = FENCE_START.exec(line);
+        const tableRow = !fence && /^\s*\|/.test(line);
+        if (tableRow !== inTable && blocks.length && blocks.at(-1)) blocks.push('');
+        blocks.push(line);
+        inTable = tableRow;
+        if (fence) {
+          if (closesFence(line, marker, fence)) fence = null;
+        } else if (marker) fence = marker[1];
+      }
+      return '\n\n' + blocks.join('\n') + '\n\n';
+    }
     if (simple && shaped.some(l => l !== '')) {
       const inline = l => escapeHtmlText(l).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
       return '\n\n<div align="center">\n\n' + shaped.filter(l => l !== '').map(inline).join('<br>\n') + '\n\n</div>\n\n';
@@ -548,7 +566,7 @@
       const info = imageMap.get(node);
       if (!info) return '';
       const target = info.path ? linkTarget(info.path) : `<${linkTarget(info.fallback)}>`;
-      const provenance = info.label ? `<!-- 图片类型：${info.label} -->\n` : '';
+      const provenance = info.label && !citationContext.standard ? `<!-- 图片类型：${info.label} -->\n` : '';
             return `\n${provenance}![${cleanAlt(node.getAttribute('alt'))}](${target})\n`;
     }
     // 音视频：http(s) 地址输出链接；blob: 临时地址无法持久化，给出提示
@@ -588,7 +606,7 @@
       const callout = /^(注意|警告|重要提醒|风险提示|危险操作)[：:！! ]*/.exec(first);
       const tip = /^(提示|小技巧|建议)[：:！! ]*/.exec(first);
       const conclusion = /^(核心结论|最终结论|结论)[：:！! ]*/.exec(first);
-      if (callout || tip || conclusion) {
+      if (!citationContext.standard && (callout || tip || conclusion)) {
         const type = callout ? 'warning' : tip ? 'tip' : 'success';
         const title = callout ? '重要提醒' : tip ? '提示' : '核心结论';
         const body = quote.split('\n').map((line, i) => i === 0 ? line.replace(/^(注意|警告|重要提醒|风险提示|危险操作|提示|小技巧|建议|核心结论|最终结论|结论)[：:！! ]*/, '').trim() : line);
@@ -610,7 +628,7 @@
       return '\n\n| ' + normalized[0].join(' | ') + ' |\n| ' + normalized[0].map(() => '---').join(' | ') + ' |\n' + normalized.slice(1).map(r => '| ' + r.join(' | ') + ' |').join('\n') + '\n\n';
     }
     // ThreadKeep 3.2：徽标 -> 行内；带边框的组件化卡片 -> 引用块（已经在卡片里面时只输出行，不再嵌套引用）
-    if (isBadge(node)) return inlineBadge(node);
+    if (isBadge(node)) return inlineBadge(node, citationContext.standard);
     // 卡片之外的横排行（如列表项里的“标题 + 徽标”）：合并成一行，而不是拆成两个段落
     if (dcomp(node) === 'row' && !isDilCard(node)) { const line = (dilLines(node, imageMap, citationContext) || []).filter(Boolean).join(' '); return line ? `\n\n${line}\n\n` : ''; }
     if (isDilCard(node)) {
@@ -657,7 +675,7 @@
     return /\n/.test(text) || Array.from(text).length > QUESTION_HEADING_MAX;
   }
   // ThreadKeep 修复【问题 4】：超长时才截断，并且在标点处断开；没超长就不加省略号
-  function userQuestionHeading(message) {
+  function userQuestionHeading(message, standard = false) {
     const text = questionText(message).replace(/[ \t]+/g, ' ');
     const head = (text.split('\n').find(line => line.trim()) || '').trim();
     const chars = Array.from(head);
@@ -669,6 +687,7 @@
       out = (m && m.index >= QUESTION_HEADING_MAX * 0.6 ? cut.slice(0, m.index + 1) : cut)
         .replace(/[，,、；;：:\s]+$/, '').trim() + '…';
     }
+    if (standard) return '# ' + escapeHtmlText(escapeInlineText(out) || '（空白提问）');
     return `# <span style="color: red;">${escapeHtmlText(escapeInlineText(out) || '（空白提问）')}</span>`;
   }
 
@@ -832,8 +851,17 @@
       `> ${fence}text\n` + quoted(body) + '\n' + `> ${fence}`;
   }
 
+  // YAML 用本地时间和原生数字、布尔值，便于 Obsidian 按类型排序和筛选。
+  function yamlFrontmatter(properties) {
+    const lines = ['---'];
+    for (const [key, value] of Object.entries(properties)) {
+      if (value !== undefined) lines.push(`${key}: ${JSON.stringify(value)}`);
+    }
+    return lines.join('\n') + '\n---\n\n';
+  }
+
     // 对外暴露的方法
-    return { escapeCell, escapeInlineText, citationFootnote, markdownNode, markdownChildren, escapeHtmlText, userQuestionHeading, isLongQuestion, tidyMarkdown, demoteHeadings, extractMessageMedia, classifyUserMessage, wrapUserCallout };
+    return { yamlFrontmatter, escapeCell, escapeInlineText, citationFootnote, markdownNode, markdownChildren, escapeHtmlText, userQuestionHeading, isLongQuestion, tidyMarkdown, demoteHeadings, extractMessageMedia, classifyUserMessage, wrapUserCallout };
   }
   globalThis.__MAIE_CREATE_MARKDOWN__ = createMarkdownTools;
 })();

@@ -11,7 +11,7 @@
     host === 'chat.deepseek.com' ? 'deepseek' : host === 'claude.ai' ? 'claude' : null;
   if (!platform || window.__threadKeepInstalled) return;
   window.__threadKeepInstalled = true;
-  const VERSION = '3.2.0';
+  const VERSION = chrome.runtime.getManifest().version;
 
   // 各平台的显示名、助手标题名、标题回退值
   const platformInfo = {
@@ -26,7 +26,7 @@
   const { roleOf, findBody, collectPlatformMessages, findPlatformScrollContainer,
     collectPlatformMessagesAcrossHistory, collectMessages, stripSpeakerPrefix, findTimelineScroller,
     collectMessagesAcrossHistory } = globalThis.__MAIE_CREATE_COLLECTOR__(platform, isVisibleImage, previewReply);
-  const { escapeInlineText, citationFootnote, markdownNode, markdownChildren, escapeHtmlText, userQuestionHeading, isLongQuestion, tidyMarkdown, demoteHeadings,
+  const { yamlFrontmatter, escapeInlineText, citationFootnote, markdownNode, markdownChildren, escapeHtmlText, userQuestionHeading, isLongQuestion, tidyMarkdown, demoteHeadings,
     extractMessageMedia, classifyUserMessage, wrapUserCallout } = globalThis.__MAIE_CREATE_MARKDOWN__(platform);
   const { cleanName, getConversationTitle, downloadTextFile, crc32, zipStore, zipStoreAsync } = globalThis.__MAIE_CREATE_EXPORTER__(platformInfo, platform);
 
@@ -52,8 +52,16 @@
 
   // 界面里任何设置项变化：规范化 -> 保存 -> 更新主题/示例目录树
   ui.hooks.settingChange = (key, value) => {
+    const before = settingsStore.shouldCaptureHtml(settings);
     settings = settingsStore.save({ ...settings, [key]: value });
+    // 切换采样时丢弃旧快照，避免缺少容器 HTML 或继续保留已关闭的样本。
+    if (before !== settingsStore.shouldCaptureHtml(settings)) pageCache = null;
     ui.applySettings(settings, true);
+  };
+
+  ui.hooks.resetScan = () => {
+    settings = settingsStore.save({ ...settings, ...settingsStore.scanOptions() });
+    ui.applySettings(settings);
   };
 
   // “显示轻量操作提示”开启时才弹出 toast
@@ -107,7 +115,9 @@
     if (!initial.length) throw new Error('没有识别到已加载的对话消息。请打开一条具体对话并刷新页面；如果仍失败，请在偏好设置中导出诊断报告。');
     if (settings.historyMode === 'loaded') return { messages: initial, scanned: 0, complete: false };
     const scan = platform === 'chatgpt' ? collectMessagesAcrossHistory : collectPlatformMessagesAcrossHistory;
-    const history = await scan(progress => { onProgress(progress); checkCancelled(); });
+    const scanOptions = { ...settingsStore.scanOptions(settings), captureHtml: settingsStore.shouldCaptureHtml(settings) };
+    const history = await scan(progress => { onProgress(progress); checkCancelled(); }, scanOptions);
+    history.scanOptions = scanOptions;
     if (!history.messages.length) throw new Error('历史采集没有获得消息，已停止导出，避免生成空文件。');
     return history;
   }
@@ -121,6 +131,9 @@
   // （页面出现新消息时，屏幕上会有缓存中没有的内容，此时放弃缓存重新扫描）
   function reusableHistory() {
     if (!settings.reuseLoaded || settings.historyMode === 'loaded' || !pageCache) return null;
+    const previous = pageCache.history.scanOptions;
+    if (!previous || previous.captureHtml !== settingsStore.shouldCaptureHtml(settings)) return null;
+    if (Object.keys(settingsStore.scanFields).some(key => previous[key] !== settings[key])) return null;
     const stats = pageCache.history.retryStats;
     if (stats?.timedOut || stats?.unfinished || pageCache.hasEmptyReplies) return null;
     if (pageCache.url !== location.href || pageCache.mode !== settings.historyMode) return null;
@@ -131,11 +144,11 @@
     return pageCache.history;
   }
 
-  function formatEmptyReply(message, messageNumber, markdownLength, reason) {
+  function formatEmptyReply(message, messageNumber, markdownLength, reason, standard) {
     const retries = message.attempts === undefined ? '未启用补采'
       : `重试 ${message.attempts}/${message.retryLimit} 次 · 其中未匹配到原消息 ${message.missingReads} 次`;
     return [
-      '> [!warning] 采集为空',
+      standard ? '> **采集为空**' : '> [!warning] 采集为空',
       `> 第 ${messageNumber} 条导出消息 · ${reason}`,
       `> ${retries} · 快照文字 ${message.text?.trim().length || 0} 字符 · 转换原文 ${markdownLength} 字符`
     ].join('\n');
@@ -315,7 +328,9 @@
   async function convertMessages(messages, history, images, { progress, checkCancelled }) {
     const { imageMaps, wantImages } = images;
     // 渲染选项通过 context 传给 markdownNode：引用模式 / 代码块 / 语言标记 / LaTeX
+    const standard = settings.markdownMode === 'standard';
     const citationContext = {
+      standard,
       byUrl: new Map(), entries: [],
       mode: !settings.includeCitations ? 'none' : settings.citationFootnotes ? 'footnote' : 'inline',
       includeCode: settings.includeCode, codeLang: settings.codeLanguage, latexSource: settings.latexSource
@@ -340,12 +355,12 @@
       if (m.role === 'user') {
         const kind = settings.distinguishFeedback ? classifyUserMessage(m) : 'question';
         if (kind === 'feedback') {
-          mdParts.push(settings.feedbackCallout === false ? `## 用户反馈\n\n${md}` : `## 用户反馈\n\n${wrapUserCallout(md)}`);
+          mdParts.push(standard || settings.feedbackCallout === false ? `## 用户反馈\n\n${md}` : `## 用户反馈\n\n${wrapUserCallout(md)}`);
         } else if (settings.questionHeading === false) {
           mdParts.push(md);   // 不用标题时正文已包含图片/附件，无需再单独附加
         } else {
           // ThreadKeep 修改：标题只放第一行摘要；较长 / 多行的提问把完整正文（已转换好的 Markdown）放在标题下面
-          mdParts.push([userQuestionHeading(m), isLongQuestion(m) ? md : extractMessageMedia(m.body, imageMap, citationContext)].filter(Boolean).join('\n\n'));
+          mdParts.push([userQuestionHeading(m, standard), isLongQuestion(m) ? md : extractMessageMedia(m.body, imageMap, citationContext)].filter(Boolean).join('\n\n'));
         }
       } else {
         const beforePrefix = md;
@@ -359,7 +374,7 @@
           if (pageCache?.history === history) pageCache.hasEmptyReplies = true;
           const reason = diagnoseEmptyReply(m, beforeCleanup, beforePrefix, afterPrefix);
           emptyReasons.set(reason, (emptyReasons.get(reason) || 0) + 1);
-          md = formatEmptyReply(m, messageNumber, markdownLength, reason);
+          md = formatEmptyReply(m, messageNumber, markdownLength, reason, standard);
         }
         mdParts.push(md);
       }
@@ -374,12 +389,13 @@
     const { mdParts, citationContext, emptyAssistantReplies, emptyReasons } = converted;
     // 整理文档头：标题、导出时间、条数、图片分类、历史扫描结果、采集方式、平台及提示
     const title = getConversationTitle();
+    const now = new Date();
     const assetLine = !wantImages ? '关闭'
       : downloadAssets ? `开启（成功打包图片 ${files.length} 张；失败时保留原链接）` : '仅保留原链接（Markdown 格式不打包文件）';
     const stats = history.retryStats;
     const header = [
       `# ${escapeInlineText(escapeHtmlText(title))}`, '',
-      `> 导出时间：${new Date().toLocaleString()}`,
+      `> 导出时间：${now.toLocaleString()}`,
       `> 识别消息：${history.messages.length} 条`,
       `> 导出消息：${messages.length} 条`,
       ...(platform === 'chatgpt' ? [`> 图片分类：用户上传 ${imageCounters['user-uploaded']} 张 / 助手生成 ${imageCounters['assistant-generated']} 张 / 引用或嵌入 ${imageCounters.referenced} 张`] : []),
@@ -387,6 +403,7 @@
       ...(stats ? [
         `> 触发补采：${stats.triggered} 条`,
         `> 补采成功：${stats.repaired} 条`,
+        `> 正文更新：${history.bodyUpdates ?? 0} 次`,
         `> 补采超时：${stats.timedOut} 条`,
         `> 补采未完成：${stats.unfinished} 条`
       ] : []),
@@ -406,17 +423,39 @@
     // 附加“图片/附件导出说明”，列出未能下载的资源
     const warningText = imageWarnings.length ? `\n\n## 图片/附件导出说明\n\n以下图片或附件未能下载，Markdown 中保留了原始链接：\n\n${imageWarnings.map(x => '- ' + x).join('\n')}\n` : '';
     // 拼装最终 Markdown（关闭元信息时只保留标题行）
-    const markdown = (settings.includeMetadata === false ? header.slice(0, 2) : header).concat(mdParts).join('\n\n') + citationDefinitions + warningText;
+    let properties = '';
+    if (!citationContext.standard && settings.yamlProperties) {
+      const localTime = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
+      const users = messages.filter(message => message.role === 'user').length;
+      const fullScan = settings.historyMode === 'auto';
+      properties = yamlFrontmatter({
+        平台: platformInfo.name,
+        导出时间: localTime.toISOString().slice(0, 19),
+        消息数量: messages.length,
+        用户消息: users,
+        助手回复: messages.length - users,
+        图片数量: sum(imageCounters),
+        图片下载失败: imageWarnings.length,
+        空回复数量: emptyAssistantReplies,
+        补采成功: stats?.repaired,
+        正文更新次数: history.bodyUpdates,
+        采集范围: fullScan ? '完整历史' : '当前已加载',
+        采集完整: fullScan ? Boolean(history.complete && history.bottomSettled !== false &&
+          !history.orderConflicts && !emptyAssistantReplies && !stats?.timedOut && !stats?.unfinished) : undefined,
+        tags: ['AI对话']
+      });
+    }
+    const markdown = properties + (settings.includeMetadata === false ? header.slice(0, 2) : header).concat(mdParts).join('\n\n') + citationDefinitions + warningText;
     return { title, markdown };
   }
 
-  async function downloadConversation({ title, markdown }, images, messageCount, { progress, checkCancelled }) {
+  async function downloadConversation({ title, markdown, sampleFile }, images, summary, { progress, checkCancelled }) {
     const { files, imageWarnings } = images;
-    const hasAssetContent = files.length > 0;
+    const packedImages = files.length;
     const fileBase = buildFileBase(title);
     const markdownName = `${fileBase}.md`;
     const asZip = settings.outputFormat === 'zip' ||
-      (settings.outputFormat === 'auto' && hasAssetContent);
+      (settings.outputFormat === 'auto' && (packedImages > 0 || Boolean(sampleFile)));
     let outputNames;
     if (!asZip) {
       progress(90);
@@ -425,6 +464,7 @@
     } else {
       // 把 Markdown 放在 ZIP 首位，然后异步打包并下载
       files.unshift({ name: markdownName, data: markdown });
+      if (sampleFile) files.push(sampleFile);
       checkCancelled();
       const blob = await zipStoreAsync(files, checkCancelled, (done, total) => {
         progress(75 + 24 * (done / Math.max(1, total)));
@@ -437,17 +477,28 @@
 
     // 显示完成状态；有失败资源时在结果里提醒
     const outputType = asZip ? 'ZIP' : 'MD';
-    let desc = `${title} · ${messageCount} 条消息 · ${asZip ? `${files.length - 1} 个资源文件` : '仅 Markdown'}（${outputType}）`;
-    if (imageWarnings.length) desc += `。有 ${imageWarnings.length} 个图片/附件无法下载，已保留原链接并在文末说明。`;
-    ui.exportDone({ desc, files: outputNames, showResult: settings.showResult, showTree: settings.keepTreePreview });
-    notify(imageWarnings.length ? `导出完成，但有 ${imageWarnings.length} 个资源未能下载` : `导出完成：${messageCount} 条消息（${outputType}）`, imageWarnings.length > 0);
+    const { users, replies, repaired, empty, incomplete } = summary;
+    const details = [
+      `${title}（${outputType}）`,
+      `用户消息 ${users} 条 · 助手回复 ${replies} 条`,
+      `补采成功 ${repaired} 条 · 空回复 ${empty} 条`
+    ];
+    if (images.wantImages && images.downloadAssets) {
+      details.push(`图片打包 ${packedImages}/${sum(images.imageCounters)} 张`);
+    }
+    if (incomplete) details.push('历史边界或加载状态未确认，请核对首尾消息。');
+    if (imageWarnings.length) details.push(`${imageWarnings.length} 张图片下载失败，详见文末。`);
+    const warning = Boolean(empty || incomplete || imageWarnings.length);
+    if (sampleFile && asZip) details.push('包含 HTML 样本，分享前请检查隐私');
+    ui.exportDone({ desc: details.join('\n'), warning, files: outputNames, showResult: settings.showResult, showTree: settings.keepTreePreview });
+    notify(warning ? '导出完成，请核对内容' : `导出完成：${users + replies} 条消息（${outputType}）`, warning);
   }
 
   // 主流程。再次点击“取消...”时：中止本页请求，并通知后台中止抓取
   async function exportChat() {
     if (exportTask) { cancelExport(); return; }
     if (settings.confirmBeforeExport && !window.confirm(
-      `即将导出当前${platformInfo.name}对话\n范围：${settings.historyMode === 'loaded' ? '仅当前已加载消息' : '完整历史（会自动滚动页面）'}\n格式：${({ auto: '自动选择', md: 'Markdown', zip: 'ZIP 压缩包' })[settings.outputFormat]}\n\n继续吗？`)) return;
+      `即将导出当前${platformInfo.name}对话\n范围：${settings.historyMode === 'loaded' ? '仅当前已加载消息' : '完整历史（会自动滚动页面）'}\n格式：${settingsStore.shouldCaptureHtml(settings) ? 'ZIP 压缩包（含 HTML 样本，请注意隐私）' : ({ auto: '自动选择', md: 'Markdown', zip: 'ZIP 压缩包' })[settings.outputFormat]}\n\n继续吗？`)) return;
     ui.showPreview();
     // 正在读取页面时，先取消读取并等它恢复滚动位置，再开始导出
     if (readTask) { readTask.cancelled = true; try { await readTask.promise; } catch (_) { /* 已在读取任务内处理 */ } }
@@ -471,7 +522,17 @@
       const converted = await convertMessages(messages, history, images, controls);
       // 阶段 4：拼装文档并下载（75–100%）。
       const output = assembleDocument(messages, history, reused, images, converted);
-      await downloadConversation(output, images, messages.length, controls);
+      if (settingsStore.shouldCaptureHtml(settings)) {
+        output.sampleFile = globalThis.__TK_CAPTURE_SAMPLES__(messages, converted, platform);
+      }
+      const users = messages.filter(message => message.role === 'user').length;
+      const summary = {
+        users, replies: messages.length - users,
+        repaired: history.retryStats?.repaired ?? 0,
+        empty: converted.emptyAssistantReplies,
+        incomplete: settings.historyMode === 'auto' && (!history.complete || history.bottomSettled === false)
+      };
+      await downloadConversation(output, images, summary, controls);
     } catch (error) {
       // 错误处理：取消和失败分别显示
       const pageRead = !!pageCache;

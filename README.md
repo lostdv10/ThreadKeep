@@ -5,6 +5,19 @@
 - **逻辑**：沿用「多平台 AI 对话导出器 v2.4.1」的采集、转换、打包代码（已加注释）。
 - **界面**：实现「ThreadKeep UI Concept 06」——三个常驻按钮、读取/导出共用的预览窗口、五个标签的偏好设置、八套主题。
 
+## 输出风格
+
+在「偏好设置 → 格式」选择 Obsidian（默认）或标准 Markdown。两者都支持单独的 MD 文件和 ZIP 归档。标准模式使用普通标题、引用、图片链接和管道表格。
+
+Obsidian 模式可开启「写入 YAML 属性」，默认关闭。属性位于文件第一行开始的 `---` 区域，供 Bases 筛选和排序。「内容 → 对话元信息」独立控制正文里的统计摘要。仅导出当前已加载内容时省略「采集完整」，避免将局部范围当作完整历史。
+
+## 构建与测试
+
+- 运行 `python tools/build_extension.py`，在浏览器中加载 `dist/`。更新源码后重新构建并重新加载扩展。只保留一个版本，不生成扩展 ZIP。
+- 「常规 → 开发者选项 → 采集 HTML」默认关闭。开启后，自动和 ZIP 模式会将 HTML 与 Markdown 配对写入对话 ZIP 内的 `tests/local/samples.json`。仅 Markdown 模式暂停采集。样本可能含私人对话与资源链接，分享前请检查。
+- 运行 `node --test tests/regression.test.js`。将含 PoolMon 表格的原始导出放在 `tests/local/baseline.md` 可启用本地样本测试。Git 忽略 `tests/local/` 和 `dist/`。
+- 后续计划：研究基于消息标识的增量导出，处理消息编辑、重新生成与对话分支。
+
 ## 安装
 
 1. 解压本压缩包。
@@ -52,13 +65,13 @@
 
 只在需要接入新设置的地方做了最小修改，均带有「ThreadKeep 新增」注释：
 
-- `markdown.js`：增加 代码块开关、代码语言开关、LaTeX 开关，引用增加 `none` 模式。
-- `collector.js`：快照多记录一份 `liveText`，用于判断读取缓存是否过期。
-- `collector.js`（3.0.2）：滚动到底后不再“固定等 250ms 就抓取”，而是反复滚到底，等高度、消息数、最后一条消息约 1 秒无变化才继续；
+- `src/markdown.js`：增加 代码块开关、代码语言开关、LaTeX 开关，引用增加 `none` 模式。
+- `src/collector.js`：快照多记录一份 `liveText`，用于判断读取缓存是否过期。
+- `src/collector.js`（3.0.2）：滚动到底后不再“固定等 250ms 就抓取”，而是反复滚到底，等高度、消息数、最后一条消息约 1 秒无变化才继续；
   ChatGPT 在扫描开头、DeepSeek/Claude 在扫描结尾各做一次。超过 6 秒仍在变化（例如 AI 仍在生成回复）则放弃等待，并在文档头提示最后几条可能不完整。
   若某个站点底部加载更慢，可调大 `settleAtBottom` 的 `interval` / `stableRounds`。
-- `background.js`：菜单文案；点击工具栏图标打开面板。
-- `content.js`：整体重写为编排层。导出流程改为 采集 → 资源 → 转换 → 打包 四个阶段，对应界面进度条。
+- `src/background.js`：菜单文案；点击工具栏图标打开面板。
+- `src/content.js`：整体重写为编排层。导出流程改为 采集 → 资源 → 转换 → 打包 四个阶段，对应界面进度条。
 - 修复：关闭「红色提问标题」时，用户消息中的图片/附件会重复输出一次。
 - 精简：旧版的「帮助 / 版本记录」弹窗未保留（新界面没有该入口）；诊断报告移到设置窗口右下角。
 
@@ -67,15 +80,15 @@
 | 文件 | 作用 |
 | --- | --- |
 | `manifest.json` | MV3 清单 |
-| `background.js` | 右键菜单、工具栏图标、跨域抓取图片/附件（可取消） |
-| `settings.js` | 设置默认值、校验、存储 |
-| `diagnostics.js` | 生成偏好设置中的独立 TXT 诊断报告 |
-| `collector.js` / `markdown.js` / `resources.js` / `exporter.js` | 采集、转换、资源、打包（沿用旧逻辑） |
-| `ui-source/panel.css`、`ui-source/panel.html` | 可编辑的界面样式与结构 |
-| `build_ui.py` | 在项目目录运行 `python build_ui.py`，重新生成 `ui-assets.js` |
-| `ui-assets.js` | 扩展加载的界面模板，由上述源文件生成 |
-| `ui.js` | 界面控制（窗口、进度、设置控件） |
-| `content.js` | 把界面与逻辑连接起来 |
+| `src/background.js` | 右键菜单、工具栏图标、跨域抓取图片/附件（可取消） |
+| `src/settings.js` | 设置默认值、校验、存储 |
+| `src/diagnostics.js` | 生成偏好设置中的独立 TXT 诊断报告 |
+| `src/collector.js` / `src/markdown.js` / `src/resources.js` / `src/exporter.js` | 采集、转换、资源、打包（沿用旧逻辑） |
+| `src/ui/panel.css`、`src/ui/panel.html` | 可编辑的界面样式与结构 |
+| `tools/build_ui.py` | 在项目目录运行 `python tools/build_ui.py`，重新生成 `src/ui/ui-assets.js` |
+| `src/ui/ui-assets.js` | 扩展加载的界面模板，由上述源文件生成 |
+| `src/ui/ui.js` | 界面控制（窗口、进度、设置控件） |
+| `src/content.js` | 把界面与逻辑连接起来 |
 
 ## 已知事项
 

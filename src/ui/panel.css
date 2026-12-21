@@ -62,3 +62,9 @@
 .progress-steps span.passed{color:var(--accent2)}
 .tk-toast{position:fixed;top:18px;left:50%;transform:translateX(-50%);z-index:200;max-width:min(520px,calc(100vw - 32px));padding:10px 14px;border:1px solid var(--accent2);background:var(--panel);color:var(--accent2);border-radius:9px;font:600 12px 'Noto Sans SC','PingFang SC','Microsoft YaHei','Hiragino Sans GB',system-ui,sans-serif;box-shadow:var(--shadow)}
 .tk-toast.warn{border-color:var(--glow);color:var(--glow)}
+
+.scan-options { margin:14px 0; font-size:12px }
+.scan-options summary { cursor:pointer; font-weight:600; padding:6px 0 }
+.scan-options .setting-row input { width:80px; height:28px; border:1px solid var(--line); border-radius:5px; background:var(--panel); color:var(--ink); padding:0 6px }
+.scan-options button { margin-top:8px; color:var(--accent); font-size:11px }
+#resultDesc { white-space:pre-line; overflow-wrap:anywhere }

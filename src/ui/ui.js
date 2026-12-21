@@ -100,6 +100,27 @@
     let toastTimer = null;
     let currentSettings = null;
 
+    const { scanFields } = globalThis.__MAIE_SETTINGS__;
+    for (const [key, field] of Object.entries(scanFields)) {
+      const row = document.createElement('label');
+      row.className = 'setting-row';
+      const caption = document.createElement('span');
+      const title = document.createElement('b');
+      title.textContent = field.label;
+      const range = document.createElement('small');
+      const unit = key.endsWith('Ms') ? '毫秒' : '次';
+      range.textContent = `${field.min}–${field.max} ${unit} · 默认 ${field.value}`;
+      caption.append(title, range);
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.dataset.key = key;
+      input.min = field.min;
+      input.max = field.max;
+      row.append(caption, input);
+      $('#scanFields').append(row);
+    }
+    $('#resetScan').addEventListener('click', () => hooks.resetScan());
+
     // ---------- 2. 平台适配 ----------
     $('#pageKicker').textContent = `${platformInfo.name.toUpperCase()} · 当前页面`;
     // DeepSeek / Claude 目前只导出文字，图片和附件开关禁用并说明原因
@@ -213,7 +234,8 @@
     function exportDone(options) {
       setRunning(false);
       $('#progressWrap').classList.add('hidden');
-      if (options.showResult) showResult('ok', '导出完成', options.desc);
+      const title = options.warning ? '导出完成，请核对内容' : '导出完成';
+      if (options.showResult) showResult(options.warning ? 'bad' : 'ok', title, options.desc);
       setCollection('导出已完成', '对话归档已准备就绪', options.showResult ? '文件已交给浏览器下载。' : options.desc);
       setStatus('COMPLETE', 'done');
       if (options.showTree && options.files?.length) renderResultTree(options.files);
@@ -285,6 +307,14 @@
           else input.value = settings[key] ?? '';
         });
       }
+      const mdOnly = settings.outputFormat === 'md';
+      $('[data-key="captureHtml"]').disabled = mdOnly;
+      $('#captureHint').textContent = mdOnly
+        ? '仅 Markdown 模式下暂停采集。请先在「导出」中选择自动或 ZIP。'
+        : '自动模式会生成 ZIP。样本含消息 HTML 和 Markdown，可能含私人对话和资源链接。';
+      const standard = settings.markdownMode === 'standard';
+      $('#obsidianProperties').classList.toggle('hidden', standard);
+      $('[data-key="feedbackCallout"]').closest('label').classList.toggle('hidden', standard);
       renderSampleTree(settings);
     }
 
@@ -293,6 +323,11 @@
       const input = event.target.closest?.('[data-key]');
       if (!input || input.disabled) return;
       if (input.type === 'radio' && !input.checked) return;
+      if (input.type === 'number') {
+        hooks.settingChange(input.dataset.key, input.valueAsNumber);
+        input.value = currentSettings[input.dataset.key];
+        return;
+      }
       const value = input.type === 'checkbox' ? input.checked : input.value;
       hooks.settingChange(input.dataset.key, value);
     }

@@ -56,8 +56,13 @@
         <label class="setting-row"><span><b>显示轻量操作提示</b><small>读取、取消和导出完成时提供状态反馈</small></span><input type="checkbox" data-key="showToasts" checked></label>
       </div>
       <div class="sect">SMART LOADING / 智能加载</div>
-      <div class="setting-note"><b>复用已确认的页面加载状态</b><p>如果已经读取过页面，或通过其他可靠方式确认历史内容已加载，点击导出时跳过重复滚动页面的步骤。</p><span class="planned">已启用 · 读取页面后导出会自动复用</span></div>
-      <div class="settings-list" style="margin-top:8px"><label class="setting-row"><span><b>复用已确认的页面加载状态</b><small>关闭后每次导出都会重新滚动并扫描整个对话</small></span><input type="checkbox" data-key="reuseLoaded"></label></div>
+      <div class="settings-list">
+        <label class="setting-row"><span><b>复用已读取的页面</b><small>完整历史模式下，优先复用 10 分钟内仍有效的扫描结果</small></span><input type="checkbox" data-key="reuseLoaded"></label>
+      </div>
+      <div class="sect">DEVELOPER / 开发者选项</div>
+      <div class="settings-list">
+        <label class="setting-row"><span><b>采集 HTML</b><small id="captureHint">将消息 HTML 和 Markdown 保存到 ZIP 的 samples.json，可能包含私人对话和资源链接。</small></span><input type="checkbox" data-key="captureHtml"></label>
+      </div>
     </section>
     <section class="setting-pane hidden" id="setting-export">
       <div class="settings-intro"><div class="panel-kicker">EXPORT / COLLECTION</div><h2>导出行为</h2><p>设置采集范围、输出类型与导出前后的处理方式。</p></div>
@@ -68,14 +73,19 @@
       </div>
       <div class="sect">OUTPUT TYPE / 导出格式</div>
       <div class="choices">
-        <label class="choice"><input type="radio" name="format" data-key="outputFormat" value="auto" checked><span><b>自动选择</b><small>无资源时使用 Markdown，有资源时使用 ZIP</small></span></label>
-        <label class="choice"><input type="radio" name="format" data-key="outputFormat" value="md"><span><b>Markdown</b><small>只生成 .md 文件</small></span></label>
-        <label class="choice"><input type="radio" name="format" data-key="outputFormat" value="zip"><span><b>ZIP 压缩包</b><small>对话与图片、附件一起归档</small></span></label>
+        <label class="choice"><input type="radio" name="format" data-key="outputFormat" value="auto" checked><span><b>自动选择</b><small>有图片文件或采集 HTML 时使用 ZIP，否则使用 Markdown</small></span></label>
+        <label class="choice"><input type="radio" name="format" data-key="outputFormat" value="md"><span><b>Markdown</b><small>只生成 .md 文件，暂停 HTML 采集</small></span></label>
+        <label class="choice"><input type="radio" name="format" data-key="outputFormat" value="zip"><span><b>ZIP 压缩包</b><small>将对话、图片和已启用的 HTML 样本一起归档</small></span></label>
       </div>
+      <details class="scan-options">
+        <summary>高级采集设置</summary>
+        <div class="settings-list" id="scanFields"></div>
+        <button type="button" id="resetScan">恢复采集默认值</button>
+      </details>
       <div class="sect">BEFORE EXPORT / 导出前处理</div>
       <div class="settings-list">
         <label class="setting-row"><span><b>导出前检查内容完整性</b><small>提示可能未加载完成的历史消息</small></span><input type="checkbox" data-key="checkIntegrity" checked></label>
-        <label class="setting-row"><span><b>导出前确认资源数量</b><small>检查图片和附件是否可访问</small></span><input type="checkbox" data-key="checkResources" checked></label>
+        <label class="setting-row"><span><b>导出前统计资源数量</b><small>显示待处理的资源数量</small></span><input type="checkbox" data-key="checkResources" checked></label>
         <label class="setting-row"><span><b>保留归档文件结构预览</b><small>在页面预览窗口中可选查看目录结构</small></span><input type="checkbox" data-key="keepTreePreview" checked></label>
       </div>
     </section>
@@ -99,6 +109,14 @@
     </section>
     <section class="setting-pane hidden" id="setting-format">
       <div class="settings-intro"><div class="panel-kicker">FORMAT / MARKDOWN</div><h2>文件与格式</h2><p>控制文件命名、资源组织和 Markdown 输出规则。</p></div>
+      <div class="sect">MARKDOWN / 输出风格</div>
+      <div class="choices">
+        <label class="choice"><input type="radio" name="markdownMode" data-key="markdownMode" value="obsidian"><span><b>Obsidian</b><small>Callout、图片宽度和可选笔记属性</small></span></label>
+        <label class="choice"><input type="radio" name="markdownMode" data-key="markdownMode" value="standard"><span><b>标准 Markdown</b><small>普通标题、引用、表格和图片链接</small></span></label>
+      </div>
+      <div class="settings-list" id="obsidianProperties">
+        <label class="setting-row"><span><b>写入 YAML 属性</b><small>在笔记开头保存平台、时间、条数和采集状态，供 Bases 筛选。独立于正文的对话元信息。</small></span><input type="checkbox" data-key="yamlProperties"></label>
+      </div>
       <div class="sect">FILE NAMING / 文件命名</div>
       <label class="field-label">对话文件名</label><input class="field" data-key="fileNameTemplate" placeholder="留空 = 使用对话标题；可用 {title} {date} {platform}" value="">
       <label class="field-label">资源目录名称</label><input class="field" data-key="assetDirectory" placeholder="assets" value="assets">
@@ -108,8 +126,8 @@
         <label class="setting-row"><span><b>保留代码语言标记</b><small>保留 Bash、Python 等语言名称和原始缩进</small></span><input type="checkbox" data-key="codeLanguage" checked></label>
         <label class="setting-row"><span><b>引用使用脚注形式</b><small>正文显示简洁脚注，来源详情按需查看</small></span><input type="checkbox" data-key="citationFootnotes" checked></label>
         <label class="setting-row"><span><b>保留原始消息顺序</b><small>始终开启：不按消息类型重新排序</small></span><input type="checkbox" checked disabled></label>
-        <label class="setting-row"><span><b>降级回复中的标题</b><small>AI 回复里的标题统一放在「## ChatGPT」之下（### 起），避免大纲混乱</small></span><input type="checkbox" data-key="demoteHeadings"></label>
-        <label class="setting-row"><span><b>用户提问使用红色一级标题</b><small>把每条用户提问渲染为醒目的 # 标题，便于在大纲中定位</small></span><input type="checkbox" data-key="questionHeading"></label>
+        <label class="setting-row"><span><b>降级回复中的标题</b><small>回复内标题从二级开始，便于按提问浏览大纲</small></span><input type="checkbox" data-key="demoteHeadings"></label>
+        <label class="setting-row"><span><b>用户提问使用一级标题</b><small>Obsidian 模式下使用红色标题</small></span><input type="checkbox" data-key="questionHeading"></label>
         <label class="setting-row"><span><b>用户反馈使用 Callout</b><small>命令输出、报错等“反馈”内容包装为 Obsidian Callout</small></span><input type="checkbox" data-key="feedbackCallout"></label>
       </div>
       <div class="sect">ARCHIVE PREVIEW / 目录预览</div>

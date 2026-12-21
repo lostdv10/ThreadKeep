@@ -10,10 +10,32 @@
   // 可选主题（与界面“主题”标签中的 8 个主题一一对应）
   const THEMES = ['sakura', 'daylight', 'matcha', 'peach', 'lavender', 'ocean', 'sunset', 'mono'];
 
+  // 默认值和允许范围同时供设置面板、存储校验和采集器使用。
+  const scanFields = {
+    scrollDelayMs: { label: 'ChatGPT 滚动等待', value: 300, min: 50, max: 5000 },
+    otherScrollDelayMs: { label: 'DeepSeek / Claude 滚动等待', value: 180, min: 50, max: 5000 },
+    retryIntervalMs: { label: 'ChatGPT 补采间隔', value: 300, min: 50, max: 5000 },
+    maxMessageRetries: { label: 'ChatGPT 每条最多补采', value: 30, min: 0, max: 100 },
+    topCheckDelayMs: { label: 'ChatGPT 顶部复查间隔', value: 600, min: 50, max: 5000 },
+    requiredTopChecks: { label: 'ChatGPT 顶部稳定次数', value: 10, min: 1, max: 30 },
+    bottomStableRounds: { label: '底部稳定次数', value: 3, min: 1, max: 20 }
+  };
+
+  function scanOptions(source = {}) {
+    const options = {};
+    for (const [key, field] of Object.entries(scanFields)) {
+      const value = source[key];
+      options[key] = Number.isInteger(value) ? Math.max(field.min, Math.min(field.max, value)) : field.value;
+    }
+    return options;
+  }
+
   // 默认设置（冻结，防止被意外修改）。类型决定了规范化时的校验方式：布尔值只接受布尔值。
   const DEFAULTS = Object.freeze({
+    ...scanOptions(),
     theme: 'sakura',              // 界面主题
     // —— 常规 ——
+    captureHtml: false,           // 开发者选项，样本随对话 ZIP 保存
     showResult: true,             // 导出完成后显示结果卡片
     rememberOptions: true,        // 记住上次使用的选项（关闭后只保存主题，其余每次恢复默认）
     confirmBeforeExport: false,   // 开始导出前弹出确认提示
@@ -35,6 +57,8 @@
     includeMetadata: true,        // 对话元信息头
     distinguishFeedback: true,    // 区分用户“提问”与“反馈”
     // —— 格式 ——
+    markdownMode: 'obsidian',
+    yamlProperties: false,
     fileNameTemplate: '',         // 文件名模板，留空=对话标题；可用 {title} {date} {platform}
     assetDirectory: 'assets',     // 图片/附件在 ZIP 内的目录名
     latexSource: true,            // 保留 LaTeX 源码
@@ -52,13 +76,14 @@
   // 规范化：以默认值为底，再逐项校验用户输入，保证存储数据缺失或被篡改时也能得到合法设置
   const normalize = raw => {
     const source = raw && typeof raw === 'object' ? raw : {};
-    const result = { ...DEFAULTS };
+    const result = { ...DEFAULTS, ...scanOptions(source) };
     for (const key of Object.keys(DEFAULTS)) {
       // 布尔项：只接受真正的布尔值，其余回退默认
       if (typeof DEFAULTS[key] === 'boolean' && typeof source[key] === 'boolean') result[key] = source[key];
     }
     if (THEMES.includes(source.theme)) result.theme = source.theme;
     // 历史模式 / 导出格式：只接受白名单里的值
+    result.markdownMode = source.markdownMode === 'standard' ? 'standard' : 'obsidian';
     result.historyMode = source.historyMode === 'loaded' ? 'loaded' : 'auto';
     result.outputFormat = ['auto', 'md', 'zip'].includes(source.outputFormat) ? source.outputFormat : 'auto';
     // 文件名模板：单行、截断到 80 字符（真正的非法字符在导出时由 cleanName 处理）
@@ -69,7 +94,8 @@
 
   // 对外接口
   globalThis.__MAIE_SETTINGS__ = {
-    THEMES,
+    THEMES, scanFields, scanOptions,
+    shouldCaptureHtml: settings => settings.captureHtml === true && settings.outputFormat !== 'md',
     // 返回默认值副本
     defaults: () => ({ ...DEFAULTS }),
     // 规范化（供外部直接校验）

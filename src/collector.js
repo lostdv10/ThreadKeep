@@ -30,6 +30,11 @@
   }
   // 在消息容器中定位“正文节点”：按候选选择器依次尝试，找到有文本或含图片/代码/表格的即返回，否则返回自身
   function findChatGPTMessageBody(el) {
+    // 同一条回复可能包含多个 Markdown 区块，中间还夹着表格或卡片。
+    const bodies = el.querySelectorAll('[data-response-body]');
+    if (bodies.length > 1) return el;
+    if (bodies.length === 1) return bodies[0];
+    if (el.querySelectorAll('.markdown').length > 1) return el;
     const selectors = [
       '[data-message-content]', '.markdown', '.prose', '[class*="markdown"]',
       '.whitespace-pre-wrap', '[data-testid*="message-content"]',
@@ -138,7 +143,8 @@
 
   // DeepSeek / Claude 历史遍历：从顶部向下逐屏滚动，每屏采集一次，合并虚拟列表中分批渲染的消息。
   // 返回 {messages, scanned(扫描轮数), complete(是否到达底部)}
-  async function collectDeepSeekOrClaudeHistory(onProgress = () => {}) {
+  async function collectDeepSeekOrClaudeHistory(onProgress = () => {}, options = {}) {
+    const limits = globalThis.__MAIE_SETTINGS__.scanOptions(options);
     const scroller = findDeepSeekOrClaudeScroller();
     const rootScroller = scroller === document.scrollingElement || scroller === document.documentElement || scroller === document.body;
     // 记住原滚动位置，结束后恢复（finally 中还原）
@@ -174,7 +180,7 @@
     try {
       // 先回到顶部，等待内容渲染
       setTop(0);
-      await pause(180);
+      await pause(limits.otherScrollDelayMs);
       // 最多 300 轮：每轮采集 -> 判断是否到底 -> 向下滚动约 72% 视口高度 -> 等待渲染
       for (let i = 0; i < 300; i++) {
         collectViewport();
@@ -185,6 +191,7 @@
           // ThreadKeep 新增：到底后不要立刻结束，先等底部内容加载稳定再采集一次；
           // 若等待期间内容变长、已不在底部，则继续往下扫（循环有 300 轮上限，不会死循环）
           bottomSettled = await settleAtBottom({
+            stableRounds: limits.bottomStableRounds,
             scrollToBottom: () => setTop(getMax()),
             signature: () => { const live = collectDeepSeekOrClaudeMessages(); const last = live[live.length - 1]; return `${scroller.scrollHeight}|${live.length}|${last ? last.text.length : 0}`; },
             onTick: () => onProgress({ passes, messages: collected.size, phase: 'bottom' })
@@ -197,7 +204,7 @@
         const next = Math.min(max, top + step);
         if (next <= top) break;
         setTop(next);
-        await pause(180);
+        await pause(limits.otherScrollDelayMs);
       }
       collectViewport();
     } finally {
@@ -240,9 +247,9 @@
         const text = (body.innerText || body.textContent || '').trim();
         const images = Array.from(body.querySelectorAll?.('img') || []).filter(isVisibleImage);
         const unitKey = item.role === 'assistant' ? item.node.getAttribute('data-content-search-unit-key') : null;
-        if (text || images.length || pendingUnits.has(unitKey)) {
+        if (text || images.length || pendingUnits.has(unitKey) || (unitKey && body.matches('[data-response-body]'))) {
           // 正文渲染后可能新增内层 data-message-id，沿用外层回复的标识。
-          out.push({ role: item.role, body, text, unitKey });
+          out.push({ role: item.role, body, text, unitKey, container: item.node });
         }
       }
     }
@@ -362,12 +369,6 @@
     return Boolean(text || body.querySelector('img[src], svg, video, audio, canvas, iframe, a[href]'));
   }
 
-  // ChatGPT 滚动与补采参数。每条消息的重试次数跨视口累计。
-  const maxMessageRetries = 30;
-  const retryIntervalMs = 300;
-  const scrollDelayMs = 300;
-  const topCheckDelayMs = 600;
-  const requiredTopChecks = 10;
   const maxPasses = 240;
 
   // 占位节点换成正文时，外层搜索标识可能变化。只用同一屏内唯一的辅助标识。
@@ -435,13 +436,22 @@
   function updateMessageSnapshot(entry, scan, pendingMessageKeys) {
     const { info, message, anchors } = entry;
     const { key } = info;
-    const { snapshots, retryCounts } = scan;
+    const { snapshots, retryCounts, limits } = scan;
     const previous = snapshots.get(key);
-    if (previous?.hasContent) return;
+    // 先读到开场白时，后续扫描仍可补全。只接受保留旧正文的扩展版本。
+    if (previous?.hasContent) {
+      if (info.role !== 'assistant' || info.text.length <= previous.text.length) return;
+      const normalize = text => text.replace(/\s+/g, ' ').trim();
+      if (!normalize(info.text).includes(normalize(previous.text))) return;
+      if (info.clone.querySelectorAll('img').length < previous.body.querySelectorAll('img').length) return;
+    }
     if (previous && !info.text && !message.body.querySelector('img')) return;
 
     const hasContent = hasSnapshotContent(info.role, info.text, info.clone);
+    if (previous?.hasContent && !hasContent) return;
+    if (previous?.hasContent) scan.bodyUpdates++;
     snapshots.set(key, {
+      outerHtml: scan.captureHtml ? message.container?.outerHTML : undefined,
       role: info.role, body: info.clone, text: info.text, liveText: info.liveText,
       bottomOrder: previous?.bottomOrder ?? info.bottomOrder,
       firstSeen: previous?.firstSeen ?? snapshots.size,
@@ -455,7 +465,7 @@
 
     // 屏幕外的占位节点进入视口后才开始计时。
     const attempts = retryCounts.get(key) || 0;
-    if (!hasContent && info.inViewport && attempts < maxMessageRetries) {
+    if (!hasContent && info.inViewport && attempts < limits.maxMessageRetries) {
       pendingMessageKeys.add(key);
     }
   }
@@ -495,7 +505,7 @@
   }
 
   async function readChatGPTViewportWithRetries(scroller, scan) {
-    const { retryCounts } = scan;
+    const { retryCounts, limits } = scan;
     // 同一屏重读时沿用待补采名单，节点暂时消失也继续等待。
     const pendingMessageKeys = new Set();
     captureChatGPTViewport(scroller, scan, pendingMessageKeys);
@@ -506,7 +516,7 @@
         for (const key of pendingMessageKeys) {
           retryCounts.set(key, (retryCounts.get(key) || 0) + 1);
         }
-        await waitForTimeline(retryIntervalMs);
+        await waitForTimeline(limits.retryIntervalMs);
         const currentBodies = captureChatGPTViewport(scroller, scan, pendingMessageKeys);
         let moved = false;
         for (const key of pendingMessageKeys) {
@@ -514,7 +524,7 @@
           const missing = !currentBodies.has(key);
           if (missing) snapshot.missingReads++;
 
-          if (snapshot.hasContent || retryCounts.get(key) >= maxMessageRetries) {
+          if (snapshot.hasContent || retryCounts.get(key) >= limits.maxMessageRetries) {
             pendingMessageKeys.delete(key);
             continue;
           }
@@ -535,26 +545,26 @@
     } finally {
       if (resumeTop !== undefined) {
         scroller.scrollTop = resumeTop;
-        await waitForTimeline(scrollDelayMs);
+        await waitForTimeline(limits.scrollDelayMs);
       }
     }
   }
 
   // 按最终快照统计，包括稍后重新出现并恢复正文的消息。
-  function summarizeRetries({ snapshots, retryCounts }) {
+  function summarizeRetries({ snapshots, retryCounts, limits }) {
     let repaired = 0;
     let timedOut = 0;
     for (const [key, attempts] of retryCounts) {
       const snapshot = snapshots.get(key);
       if (snapshot.hasContent) repaired++;
-      else if (attempts >= maxMessageRetries) timedOut++;
+      else if (attempts >= limits.maxMessageRetries) timedOut++;
     }
     const triggered = retryCounts.size;
     return { triggered, repaired, timedOut, unfinished: triggered - repaired - timedOut };
   }
 
   // 排序单位是整条消息快照，正文中的段落和图片随消息一起移动。
-  function orderChatGPTMessages({ snapshots, edges, retryCounts }) {
+  function orderChatGPTMessages({ snapshots, edges, retryCounts, limits }) {
     // 计算入度（有多少消息必须排在它前面）
     const indegree = new Map();
     for (const key of snapshots.keys()) indegree.set(key, 0);
@@ -591,18 +601,19 @@
     }
     const messages = orderedKeys.map(key => {
       // ThreadKeep 新增：liveText 保留“页面上实时渲染”时的文本，用于之后判断缓存是否过期（见 content.js）
-      const { role, body, text, liveText } = snapshots.get(key);
+      const { role, body, text, liveText, outerHtml } = snapshots.get(key);
       const attempts = retryCounts.get(key) || 0;
       const { missingReads, unitKey, messageId, hasTurnId } = snapshots.get(key);
       const identifiers = [unitKey && '搜索单元', messageId && '消息', hasTurnId && '对话轮次'].filter(Boolean);
-      return { role, body, text, liveText, attempts, missingReads, identifiers, retryLimit: maxMessageRetries };
+      return { role, body, text, liveText, outerHtml, attempts, missingReads, identifiers, retryLimit: limits.maxMessageRetries };
     });
     return { messages, orderConflicts };
   }
 
   // ChatGPT 历史遍历：从底部向上逐屏滚动并抓取快照，随后用“相邻关系 + 拓扑排序”还原消息顺序。
   // 返回 {messages, scanned, complete, orderConflicts(顺序冲突数)}
-  async function collectChatGPTHistory(onProgress = () => {}) {
+  async function collectChatGPTHistory(onProgress = () => {}, options = {}) {
+    const limits = globalThis.__MAIE_SETTINGS__.scanOptions(options);
     const timeline = document.querySelector('[data-app-action-timeline-scroll][role="region"]') || document.querySelector('main');
     if (!timeline) return { messages: collectChatGPTMessages(), scanned: 1, complete: false, orderConflicts: 0 };
 
@@ -620,7 +631,7 @@
     let topStable = 0;
     let bottomSettled = false;   // ThreadKeep 新增：底部内容是否已确认加载稳定
     // 同一条消息在不同屏出现时，沿用之前的重试次数。
-    const scan = { snapshots, edges, retryCounts: new Map(), replyKeys: new Map(), aliases: new Map() };
+    const scan = { captureHtml: options.captureHtml === true, limits, snapshots, edges, bodyUpdates: 0, retryCounts: new Map(), replyKeys: new Map(), aliases: new Map() };
 
     try {
       // 关闭平滑滚动，保证 scrollTop 立即生效；先跳到底部再向上扫描
@@ -628,6 +639,7 @@
       // ThreadKeep 修改：原来是“滚到底 -> 固定等 250ms -> 抓取”，刚滚到底时页面常常还没渲染完，会漏掉最新消息。
       // 现在改为反复滚到底，等高度、消息数、最后一条消息都稳定后才抓取第一屏。
       bottomSettled = await settleAtBottom({
+        stableRounds: limits.bottomStableRounds,
         scrollToBottom: () => { scroller.scrollTop = scroller.scrollHeight; },
         signature: () => { const live = collectChatGPTMessages(); const last = live[live.length - 1]; return `${scroller.scrollHeight}|${live.length}|${last ? last.text.length : 0}`; },
         onTick: () => onProgress({ passes: 0, messages: snapshots.size, phase: 'bottom' })
@@ -638,7 +650,7 @@
         const before = scroller.scrollTop;
         const step = Math.max(240, Math.floor((scroller.clientHeight || window.innerHeight || 800) * 0.72));
         scroller.scrollTop = Math.max(0, before - step);
-        await waitForTimeline(scrollDelayMs);
+        await waitForTimeline(limits.scrollDelayMs);
         await readChatGPTViewportWithRetries(scroller, scan);
         scanned++;
         const now = scroller.scrollTop;
@@ -646,7 +658,7 @@
         if (now <= 0) {
           const oldHeight = scroller.scrollHeight;
           const oldCount = snapshots.size;
-          await waitForTimeline(topCheckDelayMs);
+          await waitForTimeline(limits.topCheckDelayMs);
           await readChatGPTViewportWithRetries(scroller, scan);
           if (scroller.scrollTop > 0 || scroller.scrollHeight > oldHeight + 20 || snapshots.size > oldCount) {
             stagnant = 0;
@@ -656,7 +668,7 @@
           }
           // 顶部连续多轮无新增内容后确认到达对话起点。
           topStable++;
-          if (topStable >= requiredTopChecks) {
+          if (topStable >= limits.requiredTopChecks) {
             reachedTop = true;
             break;
           }
@@ -678,7 +690,7 @@
     const retryStats = summarizeRetries(scan);
     return {
       messages, scanned, complete: reachedTop && scanned < maxPasses,
-      orderConflicts, bottomSettled, retryStats, repaired: retryStats.repaired
+      orderConflicts, bottomSettled, retryStats, repaired: retryStats.repaired, bodyUpdates: scan.bodyUpdates
     };
   }
 
