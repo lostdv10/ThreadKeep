@@ -12,7 +12,7 @@ globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
 
 test('旧设置沿用 Obsidian，标准模式输出普通标题和引用', () => {
   assert.equal(settings.normalize({}).markdownMode, 'obsidian');
-  assert.equal(settings.normalize({}).yamlProperties, false);
+  assert.equal(settings.normalize({}).yamlProperties, true);
   const question = { text: '问题' };
   assert.match(markdown.userQuestionHeading(question), /<span/);
   assert.equal(markdown.userQuestionHeading(question, true), '# 问题');
@@ -82,5 +82,49 @@ test('HTML 采集默认关闭，仅在自动或 ZIP 模式下生效', () => {
   for (const outputFormat of ['auto', 'zip', 'md']) {
     const options = settings.normalize({ captureHtml: true, outputFormat });
     assert.equal(settings.shouldCaptureHtml(options), outputFormat !== 'md');
+  }
+});
+
+test('设置联动只暂停相关选项，切换回来保留偏好', () => {
+  const prefs = settings.normalize({ historyMode: 'loaded', includeCode: false, includeCitations: false,
+    distinguishFeedback: false, maxMessageRetries: 0, outputFormat: 'md', captureHtml: true });
+  const off = settings.disabledFields(prefs, 'chatgpt');
+  for (const key of ['retryIntervalMs', 'assetDirectory', 'captureHtml']) assert.equal(off[key], true, key);
+  assert.equal(prefs.captureHtml, true);
+  assert.equal(settings.disabledFields(settings.defaults(), 'chatgpt').checkIntegrity, false);
+  assert.equal(settings.disabledFields(prefs, 'claude').checkIntegrity, true);
+});
+
+test('README 和开发日志首个版本与扩展清单一致', () => {
+  const version = require('../manifest.json').version;
+  for (const file of ['README.md', 'docs/changelog.html']) {
+    const text = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+    assert.equal(text.match(/v(\d+\.\d+\.\d+)/)?.[1], version, file);
+  }
+});
+
+test('旧设置不会自动开启历史复用或恢复已删除的格式开关', () => {
+  const prefs = settings.normalize({ reuseLoaded: true, codeLanguage: false });
+  assert.equal('reuseHistory' in prefs, false);
+  assert.equal('codeLanguage' in prefs, false);
+  assert.equal('historyMode' in prefs, false);
+});
+
+test('升级后默认启用 YAML，再手动关闭后会保存', () => {
+  let stored = { threadkeepSettings: { yamlProperties: false, rememberOptions: false } };
+  globalThis.chrome = { storage: { local: {
+    get: (_, done) => done(stored),
+    set: next => { stored = next; }
+  } } };
+  try {
+    let prefs;
+    settings.load(value => { prefs = value; });
+    assert.equal(prefs.yamlProperties, true);
+    settings.save({ ...prefs, yamlProperties: false, outputFormat: 'zip' });
+    settings.load(value => { prefs = value; });
+    assert.equal(prefs.yamlProperties, false);
+    assert.equal(prefs.outputFormat, 'zip');
+  } finally {
+    delete globalThis.chrome;
   }
 });

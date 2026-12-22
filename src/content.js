@@ -3,7 +3,7 @@
   // 【content.js】ThreadKeep 内容脚本入口（编排层）。
   //   界面：ui.js（Shadow DOM，三个常驻按钮 + 预览/导出窗口 + 偏好设置窗口）
   //   逻辑：collector.js 采集消息 -> markdown.js 转 Markdown -> resources.js 抓图片/附件 -> exporter.js 打包下载
-  // 本文件负责把两边接起来：读取页面、导出对话（可取消）、设置读写、诊断报告。
+  // 本文件负责把两边接起来：读取页面、导出对话（可取消）、设置读写。
   //
   // 根据域名识别平台，非支持站点或已安装过则直接退出（防止重复注入）
   const host = location.hostname.toLowerCase();
@@ -11,7 +11,6 @@
     host === 'chat.deepseek.com' ? 'deepseek' : host === 'claude.ai' ? 'claude' : null;
   if (!platform || window.__threadKeepInstalled) return;
   window.__threadKeepInstalled = true;
-  const VERSION = chrome.runtime.getManifest().version;
 
   // 各平台的显示名、助手标题名、标题回退值
   const platformInfo = {
@@ -55,20 +54,23 @@
     const before = settingsStore.shouldCaptureHtml(settings);
     settings = settingsStore.save({ ...settings, [key]: value });
     // 切换采样时丢弃旧快照，避免缺少容器 HTML 或继续保留已关闭的样本。
-    if (before !== settingsStore.shouldCaptureHtml(settings)) pageCache = null;
+    if (before !== settingsStore.shouldCaptureHtml(settings) || key in settingsStore.scanFields) clearReadCache();
     ui.applySettings(settings, true);
   };
 
   ui.hooks.resetScan = () => {
+    clearReadCache();
     settings = settingsStore.save({ ...settings, ...settingsStore.scanOptions() });
     ui.applySettings(settings);
   };
 
-  // “显示轻量操作提示”开启时才弹出 toast
-  const notify = (message, warn = false) => { if (settings.showToasts) ui.toast(message, warn); };
+  const notify = (message, warn = false) => { ui.toast(message, warn); };
 
   // 站点切换页面时可能重建 <body>，每 2 秒确认一次界面仍挂在页面上（不读取任何消息内容，保持轻量）
-  window.setInterval(() => ui.ensureAttached(), 2000);
+  window.setInterval(() => {
+    ui.ensureAttached();
+    if (pageCache && cacheExpired()) clearReadCache();
+  }, 2000);
 
   // ====================================================================
   // 2. 通用辅助
@@ -88,7 +90,7 @@
     const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
     return cleanName(template.replace(/\{title\}/gi, title).replace(/\{date\}/gi, day).replace(/\{platform\}/gi, platformInfo.name)) || cleanName(title);
   }
-  // ThreadKeep 3.2：图片文件名里的“可读标题”——优先取 alt，其次是覆盖在图片上的按钮 aria-label（“Open 页面标题”）。
+  // 图片文件名里的“可读标题”——优先取 alt，其次是覆盖在图片上的按钮 aria-label（“Open 页面标题”）。
   // 只保留字母、数字、汉字、下划线和连字符（空格和括号会破坏 Markdown 图片链接），最多 40 个字符；没有有意义的标题则返回空串
   function imageSlug(img) {
     const overlay = img.closest('[data-d-component="image"]');
@@ -109,11 +111,10 @@
   // ====================================================================
   // 3. 历史采集与“已读取页面”缓存
   // ====================================================================
-  // 采集完整历史：ChatGPT 用时间线遍历，DeepSeek / Claude 用滚动遍历；选“仅已加载”则只取当前渲染的消息
+  // 采集完整历史：ChatGPT 用时间线遍历，DeepSeek / Claude 用滚动遍历
   async function collectHistory(checkCancelled, onProgress) {
     const initial = collectMessages();
-    if (!initial.length) throw new Error('没有识别到已加载的对话消息。请打开一条具体对话并刷新页面；如果仍失败，请在偏好设置中导出诊断报告。');
-    if (settings.historyMode === 'loaded') return { messages: initial, scanned: 0, complete: false };
+    if (!initial.length) throw new Error('没有识别到已加载的对话消息。请打开一条具体对话并刷新页面。');
     const scan = platform === 'chatgpt' ? collectMessagesAcrossHistory : collectPlatformMessagesAcrossHistory;
     const scanOptions = { ...settingsStore.scanOptions(settings), captureHtml: settingsStore.shouldCaptureHtml(settings) };
     const history = await scan(progress => { onProgress(progress); checkCancelled(); }, scanOptions);
@@ -124,20 +125,32 @@
 
   // 已读取页面的缓存：保存最近一次完整扫描结果，导出时可直接复用，避免再滚动一遍
   let pageCache = null;
-  function rememberPage(history) {
-    pageCache = { url: location.href, time: Date.now(), mode: settings.historyMode, history, keys: new Set(history.messages.map(fingerprint)) };
+  function clearReadCache() {
+    if (pageCache) ui.clearReadPreview();
+    pageCache = null;
+    if (!readTask) ui.setReadActive(false);
   }
-  // 判断缓存是否仍可用：同一页面、10 分钟内、同一采集模式，且当前屏幕上的消息都在缓存里
+
+  function cacheExpired() {
+    return pageCache.url !== location.href || Date.now() - pageCache.time > 10 * 60 * 1000;
+  }
+
+  function rememberPage(history) {
+    const stats = history.retryStats;
+    if (!history.complete ||
+        history.bottomSettled === false || stats?.timedOut || stats?.unfinished) {
+      pageCache = null;
+      return;
+    }
+    pageCache = { url: location.href, time: Date.now(), history, keys: new Set(history.messages.map(fingerprint)) };
+  }
+  // 判断缓存是否仍可用：同一页面、10 分钟内，且当前屏幕上的消息都在缓存里
   // （页面出现新消息时，屏幕上会有缓存中没有的内容，此时放弃缓存重新扫描）
   function reusableHistory() {
-    if (!settings.reuseLoaded || settings.historyMode === 'loaded' || !pageCache) return null;
+    if (!pageCache || cacheExpired()) return null;
     const previous = pageCache.history.scanOptions;
     if (!previous || previous.captureHtml !== settingsStore.shouldCaptureHtml(settings)) return null;
     if (Object.keys(settingsStore.scanFields).some(key => previous[key] !== settings[key])) return null;
-    const stats = pageCache.history.retryStats;
-    if (stats?.timedOut || stats?.unfinished || pageCache.hasEmptyReplies) return null;
-    if (pageCache.url !== location.href || pageCache.mode !== settings.historyMode) return null;
-    if (Date.now() - pageCache.time > 10 * 60 * 1000) return null;
     const current = collectMessages();
     if (!current.length) return null;
     for (const m of current) if (!pageCache.keys.has(fingerprint(m))) return null;
@@ -199,30 +212,40 @@
   async function readPage() {
     ui.showPreview();
     if (exportTask) { notify('导出正在进行，请先等待完成或取消'); return; }
-    if (readTask) return;                 // 已在读取中
+    if (readTask) {
+      readTask.cancelled = true;
+      return;
+    }
+    if (pageCache && !cacheExpired()) {
+      clearReadCache();
+      ui.readCancelled();
+      return;
+    }
+    clearReadCache();
+    ui.setReadActive(true);
+    const readUrl = location.href;
     const task = { cancelled: false };
-    const checkCancelled = () => { if (task.cancelled) throw new Error(CANCELLED); };
+    const checkCancelled = () => { if (task.cancelled || location.href !== readUrl) throw new Error(CANCELLED); };
     task.promise = (async () => {
       ui.readStarted();
       try {
         const history = await collectHistory(checkCancelled, ({ passes, messages: count, phase }) => ui.readProgress(phase === 'bottom' ? '正在等待页面底部内容加载完成…' : `已扫描 ${passes} 轮 · 识别 ${count} 条消息…`));
-        if (settings.historyMode === 'auto') rememberPage(history);
+        checkCancelled();
         const stats = summarizePage(history.messages);
-        const note = settings.historyMode === 'loaded'
-          ? '已按设置仅读取当前已加载的消息。点击「导出对话」即可导出。'
-          : history.complete
-            ? '历史已遍历完成。点击「导出对话」即可导出，导出时会复用这次读取的结果。'
+        rememberPage(history);
+        const note = history.complete
+            ? (pageCache ? '历史已遍历完成。导出时会先检查缓存是否仍然有效。' : '历史已遍历完成。导出时会重新扫描。')
             : '未能确认遍历到对话边界，历史可能不完整。可稍后重试，或点击「导出对话」。';
         ui.readDone({
           title: getConversationTitle(),
           subtitle: `${platformInfo.name} 对话 · 读取于 ${new Date().toLocaleTimeString()}`,
           count: history.messages.length, ...stats,
-          complete: settings.historyMode === 'loaded' || history.complete, note
+          complete: history.complete, note
         });
       } catch (error) {
         if (error?.message === CANCELLED) ui.readCancelled();
         else { console.error('[ThreadKeep] 读取失败', error); ui.readFailed(error.message || String(error)); }
-      } finally { readTask = null; }
+      } finally { readTask = null; ui.setReadActive(Boolean(pageCache)); }
     })();
     readTask = task;
     await task.promise;
@@ -235,6 +258,7 @@
   async function collectExportMessages({ checkCancelled, progress }) {
     let history = reusableHistory();
     const reused = !!history;
+    if (!reused) clearReadCache();
     if (reused) {
       progress(24);
       ui.setDetail(`已复用 ${Math.max(1, Math.round((Date.now() - pageCache.time) / 60000))} 分钟内读取的页面状态，跳过重复滚动。`);
@@ -244,24 +268,20 @@
         progress(collectPercent(passes));
         ui.setDetail(phase === 'bottom' ? '正在等待页面底部内容加载完成…' : `已扫描 ${passes} 轮 · 识别 ${count} 条消息…`);
       });
-      if (settings.historyMode === 'auto') rememberPage(history);
     }
     checkCancelled();
     // 安全保护：（ChatGPT）未确认到达起点时中止，避免导出不完整文件；可在设置里关闭该检查
-    if (settings.checkIntegrity && platform === 'chatgpt' && settings.historyMode !== 'loaded' && !history.complete) {
-      throw new Error(`历史遍历未能确认到达对话起点（已扫描 ${history.scanned || 0} 轮，识别 ${history.messages.length} 条）。本次没有导出不完整文件。请稍后重试，或在设置中选择“当前已加载”，或关闭“导出前检查内容完整性”。`);
+    if (settings.checkIntegrity && platform === 'chatgpt' && !history.complete) {
+      throw new Error(`历史遍历未能确认到达对话起点（已扫描 ${history.scanned || 0} 轮，识别 ${history.messages.length} 条）。本次没有导出不完整文件。请稍后重试，或关闭“导出前检查内容完整性”。`);
     }
-    // 按设置筛选消息类型
-    const messages = history.messages.filter(m => m.role === 'user' ? settings.includeUser : settings.includeAssistant);
-    if (!messages.length) throw new Error('按当前“内容”设置筛选后没有可导出的消息。');
     progress(24);
-    return { history, messages, reused };
+    return { history, messages: history.messages, reused };
   }
 
   // 图片按类型和地址去重，每条消息保留独立的 DOM 节点映射。
   async function prepareImages(messages, { task, progress, checkCancelled }) {
     // 本次要处理的资源（仅 ChatGPT 支持）。Markdown 格式下只保留原链接，不下载
-    const wantImages = platform === 'chatgpt' && settings.includeImages;
+    const wantImages = platform === 'chatgpt';
     const downloadAssets = settings.outputFormat !== 'md';
     if (settings.checkResources && wantImages) {
       const imageTotal = sum(imageCounts(messages));
@@ -309,7 +329,7 @@
           // 按类型决定文件名前缀，目录来自设置
           const prefix = folder === 'user-uploaded' ? 'user' : folder === 'assistant-generated' ? 'generated' : 'reference';
           const categoryNo = imageCounters[category.type];
-          const path = `${assetDir}/${prefix}-${String(categoryNo).padStart(3, '0')}${imageSlug(img)}.${extensionFor(decoded.mime)}`;   // ThreadKeep 3.2：序号 + alt 标题，便于在 Obsidian 里辨认
+          const path = `${assetDir}/${prefix}-${String(categoryNo).padStart(3, '0')}${imageSlug(img)}.${extensionFor(decoded.mime)}`;   // 序号 + alt 标题，便于在 Obsidian 里辨认
           const info = { path, fallback: src, label: category.label };
           files.push({ name: path, data: decoded.bytes });
           globalImageMap.set(dedupeKey, info); imageMap.set(img, info);
@@ -332,8 +352,8 @@
     const citationContext = {
       standard,
       byUrl: new Map(), entries: [],
-      mode: !settings.includeCitations ? 'none' : settings.citationFootnotes ? 'footnote' : 'inline',
-      includeCode: settings.includeCode, codeLang: settings.codeLanguage, latexSource: settings.latexSource
+      mode: 'footnote',
+      includeCode: true, codeLang: true, latexSource: true
     };
     const mdParts = [];   // 每条消息转换后的 Markdown 片段
     let emptyAssistantReplies = 0;
@@ -353,11 +373,9 @@
       if (!md && m.text) md = m.text;
       // 用户消息：反馈 -> “## 用户反馈”（可套 Callout）；提问 -> 红色一级标题，并附上图片/附件
       if (m.role === 'user') {
-        const kind = settings.distinguishFeedback ? classifyUserMessage(m) : 'question';
+        const kind = classifyUserMessage(m);
         if (kind === 'feedback') {
-          mdParts.push(standard || settings.feedbackCallout === false ? `## 用户反馈\n\n${md}` : `## 用户反馈\n\n${wrapUserCallout(md)}`);
-        } else if (settings.questionHeading === false) {
-          mdParts.push(md);   // 不用标题时正文已包含图片/附件，无需再单独附加
+          mdParts.push(standard ? `## 用户反馈\n\n${md}` : `## 用户反馈\n\n${wrapUserCallout(md)}`);
         } else {
           // ThreadKeep 修改：标题只放第一行摘要；较长 / 多行的提问把完整正文（已转换好的 Markdown）放在标题下面
           mdParts.push([userQuestionHeading(m, standard), isLongQuestion(m) ? md : extractMessageMedia(m.body, imageMap, citationContext)].filter(Boolean).join('\n\n'));
@@ -365,13 +383,13 @@
       } else {
         const beforePrefix = md;
         const afterPrefix = stripSpeakerPrefix(md);
-        md = settings.demoteHeadings === false ? afterPrefix : demoteHeadings(afterPrefix, 2);
+        md = demoteHeadings(afterPrefix, 2);
 
         const messageNumber = mi + 1;
         const markdownLength = beforeCleanup.trim().length;
         if (!md.trim()) {
           emptyAssistantReplies++;
-          if (pageCache?.history === history) pageCache.hasEmptyReplies = true;
+          if (pageCache?.history === history) clearReadCache();
           const reason = diagnoseEmptyReply(m, beforeCleanup, beforePrefix, afterPrefix);
           emptyReasons.set(reason, (emptyReasons.get(reason) || 0) + 1);
           md = formatEmptyReply(m, messageNumber, markdownLength, reason, standard);
@@ -412,7 +430,7 @@
       // ThreadKeep 新增：滚到底后页面内容超时仍在变化（如 AI 仍在生成回复），提示最新消息可能不完整
       ...(history.bottomSettled === false ? ['> 注意：滚动到底部后页面内容仍在变化（可能仍在生成回复），最后几条消息可能不完整。'] : []),
       ...(history.orderConflicts ? [`> 顺序约束冲突：${history.orderConflicts} 条消息采用位置回退排序，请核对该部分`] : []),
-      `> 采集方式：${settings.historyMode === 'loaded' ? '仅当前已加载消息' : '自动遍历历史'}${reused ? '（复用已读取的页面状态）' : ''}`,
+      `> 采集方式：自动遍历历史${reused ? '（复用已读取的页面状态）' : ''}`,
       ...(platform === 'chatgpt' ? [`> 图片和附件：${assetLine}`] : []),
       `> 平台：${platformInfo.name}`, ...(platform === 'chatgpt' ? ['> 注意：ChatGPT 虚拟化可能隐藏部分历史，建议用长对话核对导出条数。'] : [history.complete ? '> 已自动遍历当前页面可滚动区域；建议用长对话核对导出条数。' : '> 注意：页面未确认遍历到底部，虚拟列表未加载的历史可能不会包含。']), ''
     ];
@@ -427,7 +445,6 @@
     if (!citationContext.standard && settings.yamlProperties) {
       const localTime = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
       const users = messages.filter(message => message.role === 'user').length;
-      const fullScan = settings.historyMode === 'auto';
       properties = yamlFrontmatter({
         平台: platformInfo.name,
         导出时间: localTime.toISOString().slice(0, 19),
@@ -439,13 +456,13 @@
         空回复数量: emptyAssistantReplies,
         补采成功: stats?.repaired,
         正文更新次数: history.bodyUpdates,
-        采集范围: fullScan ? '完整历史' : '当前已加载',
-        采集完整: fullScan ? Boolean(history.complete && history.bottomSettled !== false &&
-          !history.orderConflicts && !emptyAssistantReplies && !stats?.timedOut && !stats?.unfinished) : undefined,
+        采集范围: '完整历史',
+        采集完整: Boolean(history.complete && history.bottomSettled !== false &&
+          !history.orderConflicts && !emptyAssistantReplies && !stats?.timedOut && !stats?.unfinished),
         tags: ['AI对话']
       });
     }
-    const markdown = properties + (settings.includeMetadata === false ? header.slice(0, 2) : header).concat(mdParts).join('\n\n') + citationDefinitions + warningText;
+    const markdown = properties + header.concat(mdParts).join('\n\n') + citationDefinitions + warningText;
     return { title, markdown };
   }
 
@@ -490,15 +507,13 @@
     if (imageWarnings.length) details.push(`${imageWarnings.length} 张图片下载失败，详见文末。`);
     const warning = Boolean(empty || incomplete || imageWarnings.length);
     if (sampleFile && asZip) details.push('包含 HTML 样本，分享前请检查隐私');
-    ui.exportDone({ desc: details.join('\n'), warning, files: outputNames, showResult: settings.showResult, showTree: settings.keepTreePreview });
+    ui.exportDone({ desc: details.join('\n'), warning, files: outputNames });
     notify(warning ? '导出完成，请核对内容' : `导出完成：${users + replies} 条消息（${outputType}）`, warning);
   }
 
   // 主流程。再次点击“取消...”时：中止本页请求，并通知后台中止抓取
   async function exportChat() {
     if (exportTask) { cancelExport(); return; }
-    if (settings.confirmBeforeExport && !window.confirm(
-      `即将导出当前${platformInfo.name}对话\n范围：${settings.historyMode === 'loaded' ? '仅当前已加载消息' : '完整历史（会自动滚动页面）'}\n格式：${settingsStore.shouldCaptureHtml(settings) ? 'ZIP 压缩包（含 HTML 样本，请注意隐私）' : ({ auto: '自动选择', md: 'Markdown', zip: 'ZIP 压缩包' })[settings.outputFormat]}\n\n继续吗？`)) return;
     ui.showPreview();
     // 正在读取页面时，先取消读取并等它恢复滚动位置，再开始导出
     if (readTask) { readTask.cancelled = true; try { await readTask.promise; } catch (_) { /* 已在读取任务内处理 */ } }
@@ -511,7 +526,6 @@
     ui.exportStarted();
 
     try {
-      if (!settings.includeUser && !settings.includeAssistant) throw new Error('请在「偏好设置 → 内容」中至少选择用户消息或 AI 回复。');
 
       const controls = { task, progress, checkCancelled };
       // 阶段 1：读取历史并筛选消息（0–24%）。
@@ -530,7 +544,7 @@
         users, replies: messages.length - users,
         repaired: history.retryStats?.repaired ?? 0,
         empty: converted.emptyAssistantReplies,
-        incomplete: settings.historyMode === 'auto' && (!history.complete || history.bottomSettled === false)
+        incomplete: (!history.complete || history.bottomSettled === false)
       };
       await downloadConversation(output, images, summary, controls);
     } catch (error) {
@@ -560,22 +574,7 @@
   ui.hooks.exportToggle = exportChat;
 
   // ====================================================================
-  // 6. 诊断报告（设置窗口右下角）
-  // ====================================================================
-  // 只含版本、页面布局类型、各类计数和状态，不含对话正文、图片地址、cookie 或令牌
-  function exportDiagnostics() {
-    const messages = collectMessages();
-    const report = globalThis.__TK_DIAGNOSTICS__.buildReport({
-      platform, platformName: platformInfo.name, version: VERSION,
-      messages, classifyUserMessage, hasCache: Boolean(pageCache)
-    });
-    downloadTextFile(`ThreadKeep_${platformInfo.name}_Diagnostic_v${VERSION}.txt`, report);
-    notify('诊断报告已下载');
-  }
-  ui.hooks.diagnostics = exportDiagnostics;
-
-  // ====================================================================
-  // 7. 后台消息（右键菜单 / 工具栏图标）
+  // 6. 后台消息（右键菜单 / 工具栏图标）
   // ====================================================================
   chrome.runtime.onMessage.addListener(message => {
     if (message?.type === 'CGPT_EXPORT_SHOW') { ui.ensureAttached(); ui.showPreview(); }

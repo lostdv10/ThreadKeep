@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ThreadKeep · 开发日志</title>
+<style>
+:root{color-scheme:light dark;--accent:light-dark(#00665b,#80dfcc);--rule:light-dark(#dce5e3,#354543)}
+body{font:16px/1.85 system-ui,sans-serif;max-width:720px;margin:auto;padding:clamp(20px,6vw,72px) 6%}
+header,article{border-bottom:1px solid var(--rule);padding:1.6rem 0}
+header b,time,h3{color:var(--accent)}header b{letter-spacing:.14em}
+h1,h2,h3,p{margin:0}h1{font-size:2.1rem}h2{font-size:1.45rem}h3{margin-top:1rem;font-size:1rem}
+ul{padding-left:1.3em;margin:.25rem 0}li+li{margin-top:.38rem}time{font-size:.9rem}
+code{font-size:.88em}details{margin-top:1em}summary{cursor:pointer;color:var(--accent)}
+</style>
+<header><b>THREADKEEP</b><h1>开发日志</h1><p>按版本记录功能变化、修复和升级注意事项。</p></header>
+<main>
+<article><time datetime="2026-12-22">2026 年 12 月 22 日 · 开发中</time>
+<h2>v3.2.0 · 手动读取与复用</h2>
+<p>统一遍历完整历史，仅复用手动读取的有效结果。点击取消读取可停止扫描或清除缓存。移除内容和交互开关，自动保存偏好，Obsidian 默认写入 YAML。导出设置合并到常规，移除独立 TXT 诊断报告，保留可选 HTML 样本。</p></article>
+<article>
+<time datetime="2026-12-22">2026 年 12 月 22 日 · 本地构建</time>
+<h2>v3.1.1 · 精简设置</h2>
+<p>放大设置文字，移除冗余开关。格式规则采用原默认值，多文件导出可直接查看文件列表。标明仅 Markdown 保留图片链接，说明当前渲染范围。历史复用改为默认关闭，升级后需要重新开启。</p>
+</article>
+<article>
+<time datetime="2026-12-21">2026 年 12 月 21 日 · 本地构建</time>
+<h2>v3.1.0 · 导出格式与采集设置</h2>
+<h3>导出与排查</h3>
+<ul>
+<li>增加标准 Markdown 与 Obsidian 两种输出风格，Obsidian 可写入 YAML 属性。</li>
+<li>长回复分段加载时，后续扫描可以用更完整的正文更新旧快照。</li>
+<li>统一开发版和正式版。在常规设置中按需采集 HTML，默认关闭。样本随对话 ZIP 保存，可能含私人内容。</li>
+</ul>
+<h3>偏好设置</h3>
+<ul>
+<li>移除暂不支持的占位项。根据平台和采集范围显示高级参数，关联选项暂时停用时保留原值。</li>
+<li>至少保留一种消息类型。目录示例跟随消息、图片、文件格式和 HTML 采集设置更新。</li>
+</ul>
+<h3>升级提示</h3>
+<p>沿用原有偏好。原先加载 dist/dev 的用户请改为加载 dist，并停用旧实例。构建不再生成扩展压缩包。</p>
+</article>
+<article>
+<time datetime="2026-12-02">2026 年 12 月 2 日</time> – <time datetime="2026-12-21">12 月 21 日</time>
+<h2>v3.0.2 · 长对话采集与格式修复</h2>
+<h3>12 月 21 日 · 源码与构建</h3>
+<p>扩展源码移入 <code>src/</code>，测试和构建工具分别放入 <code>tests/</code> 与 <code>tools/</code>。生成的扩展可从 <code>dist/</code> 直接加载。该次提交仍使用 3.0.2，部分功能也收录在上方 3.1.0 的本地构建记录中。</p>
+<h3>12 月 15 日 · 空回复与表格</h3>
+<ul>
+<li>识别只有“ChatGPT 说”等前缀的空回复。占位节点换成正文后，利用同屏标识重新匹配原消息，继续补采。</li>
+<li>拆分消息快照、补采和排序逻辑，增加独立诊断报告。补齐界面 HTML、CSS 源文件与生成脚本。</li>
+<li>带标题的引用表格改用 Obsidian Callout，标题与表头间保留空行，修复表格显示成源码的问题。补充行首符号转义。</li>
+</ul>
+<h3>12 月 7 日 · Markdown 与图片</h3>
+<ul>
+<li>长提问保留完整正文，标题只取首行摘要。调整回复内的标题层级，减少大纲中重复的说话人标题。</li>
+<li>识别代码块语言，将部分成对字段卡片转换为表格。图片文件名可附带可读标题。</li>
+<li>遇到尚未渲染的空消息，尝试回到首次出现的位置重新读取。</li>
+</ul>
+<h3>12 月 2 日 · 历史加载</h3>
+<p>自动滚动到底部，连续检查页面高度、消息数量和末条内容。等待超时时提示末尾可能不完整。</p>
+<details><summary>对应提交</summary><code>99598d7 · bc2fcc0 · bc687ef · 6a24c80 · 2f3cede · c348c9e · 8db4447</code></details>
+</article>
+<article>
+<time datetime="2026-11-22">2026 年 11 月 22 日</time> – <time datetime="2026-11-28">11 月 28 日</time>
+<h2>v3.0.0 · 更名为 ThreadKeep</h2>
+<ul>
+<li>11 月 28 日，右下角入口默认收起为一个小图标，点击后展开操作按钮。</li>
+<li>11 月 22 日，重做界面。读取页面与导出对话共用预览窗口，偏好设置分为五个标签页，提供八套主题。</li>
+</ul>
+<details><summary>对应提交</summary><code>9dd1e3d · 918ee18</code></details>
+</article>
+<article>
+<time datetime="2026-11-18">2026 年 11 月 18 日</time>
+<h2>v2.4.1 · 拆分导出模块</h2>
+<p>将采集、资源处理、Markdown 转换、打包和设置从主脚本中拆出，补充代码注释。这个版本仍可能漏掉末尾消息，当时的临时办法是先手动滚动到最后一条。</p>
+<details><summary>版本号核对</summary><p>提交 <code>397d7a2</code> 的标题写作 v4.1。该提交的 manifest.json 与 package.json 均为 2.4.1，本页按文件记录。</p></details>
+</article>
+<article>
+<time datetime="2026-11-10">2026 年 11 月 10 日</time>
+<h2>v2.3.7 · 多平台 AI 对话导出器</h2>
+<p>仓库中最早可核实的扩展版本，项目当时名为 Multi_AI_Conversation_Exporter。支持将 ChatGPT、DeepSeek 和 Claude 对话导出为适合 Obsidian 的 Markdown，包含图片或附件时可打包为 ZIP。</p>
+<details><summary>对应提交与标签</summary><p>初始化 <code>3a8171e</code>，扩展源码 <code>2768b05</code>。标签 <code>Multi_AI_Conversation_Exporter_v2.3.7_20261110</code>。</p></details>
+</article>
+</main>
+<footer><p>早期记录依据 Git 提交、当时的扩展清单和 README 整理。日期为提交或本地构建日期，不能据此推定商店发布日期。</p></footer>
+</html>

@@ -174,7 +174,7 @@
   }
 
   // ── 消息资源统计 ──
-  // 统计各类图片数量（按 类型+地址 去重），用于诊断报告
+  // 统计各类图片数量（按 类型+地址 去重），用于页面预览与导出统计
   function imageCounts(messages) {
     const counts = { 'user-uploaded': 0, 'assistant-generated': 0, referenced: 0 };
     const seen = new Set();

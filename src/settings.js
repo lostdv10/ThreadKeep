@@ -36,37 +36,15 @@
     theme: 'sakura',              // 界面主题
     // —— 常规 ——
     captureHtml: false,           // 开发者选项，样本随对话 ZIP 保存
-    showResult: true,             // 导出完成后显示结果卡片
-    rememberOptions: true,        // 记住上次使用的选项（关闭后只保存主题，其余每次恢复默认）
-    confirmBeforeExport: false,   // 开始导出前弹出确认提示
-    showToasts: true,             // 显示轻量操作提示
-    reuseLoaded: true,            // 复用已读取页面的加载状态，导出时跳过重复滚动
     // —— 导出 ——
-    historyMode: 'auto',          // auto=完整历史（自动滚动遍历） / loaded=仅当前已加载
     outputFormat: 'auto',         // auto=无资源 md，有资源 zip / md=仅 md / zip=始终 zip
     checkIntegrity: true,         // 历史未确认完整（ChatGPT）时中止导出
     checkResources: true,         // 导出前统计并显示将处理的图片/附件数量
-    keepTreePreview: true,        // 导出完成后可查看文件结构
-    // —— 内容 ——
-    includeUser: true,            // 用户消息
-    includeAssistant: true,       // AI 回复
-    includeImages: true,          // 图片（仅 ChatGPT）
-    includeAttachments: false,    // 普通附件：3.2 起不再导出（只导出图片），该项保留仅为兼容旧设置
-    includeCode: true,            // 代码块
-    includeCitations: true,       // 来源引用
-    includeMetadata: true,        // 对话元信息头
-    distinguishFeedback: true,    // 区分用户“提问”与“反馈”
     // —— 格式 ——
     markdownMode: 'obsidian',
-    yamlProperties: false,
+    yamlProperties: true,
     fileNameTemplate: '',         // 文件名模板，留空=对话标题；可用 {title} {date} {platform}
     assetDirectory: 'assets',     // 图片/附件在 ZIP 内的目录名
-    latexSource: true,            // 保留 LaTeX 源码
-    codeLanguage: true,           // 保留代码语言标记
-    citationFootnotes: true,      // 引用使用脚注形式（关闭则为行内链接）
-    demoteHeadings: true,         // 降级回复里的标题（统一放在「## 助手」之下，避免大纲混乱）
-    questionHeading: true,        // 用户提问使用红色一级标题
-    feedbackCallout: true         // 用户反馈使用 Callout
   });
 
   // 目录名清洗：替换 Windows 非法字符为 _，去掉首尾的点和斜杠，截断到 40 字符，为空则回退默认
@@ -84,7 +62,6 @@
     if (THEMES.includes(source.theme)) result.theme = source.theme;
     // 历史模式 / 导出格式：只接受白名单里的值
     result.markdownMode = source.markdownMode === 'standard' ? 'standard' : 'obsidian';
-    result.historyMode = source.historyMode === 'loaded' ? 'loaded' : 'auto';
     result.outputFormat = ['auto', 'md', 'zip'].includes(source.outputFormat) ? source.outputFormat : 'auto';
     // 文件名模板：单行、截断到 80 字符（真正的非法字符在导出时由 cleanName 处理）
     result.fileNameTemplate = String(source.fileNameTemplate ?? '').replace(/[\r\n]+/g, ' ').slice(0, 80);
@@ -92,9 +69,22 @@
     return result;
   };
 
+  // 仅控制设置面板的可用状态，不清除用户之前选好的值。
+  function disabledFields(settings, platform) {
+    const chatgpt = platform === 'chatgpt';
+    const images = chatgpt;
+    return {
+      checkIntegrity: !chatgpt,
+      checkResources: !images,
+      assetDirectory: !images || settings.outputFormat === 'md',
+      captureHtml: settings.outputFormat === 'md',
+      retryIntervalMs: settings.maxMessageRetries === 0
+    };
+  }
+
   // 对外接口
   globalThis.__MAIE_SETTINGS__ = {
-    THEMES, scanFields, scanOptions,
+    THEMES, scanFields, scanOptions, disabledFields,
     shouldCaptureHtml: settings => settings.captureHtml === true && settings.outputFormat !== 'md',
     // 返回默认值副本
     defaults: () => ({ ...DEFAULTS }),
@@ -103,17 +93,18 @@
     // 异步读取并回调；读取失败（如无 storage 权限）时回退默认设置，保证流程不中断
     load(callback) {
       try {
-        chrome.storage.local.get([STORAGE_KEY], result => callback(normalize(result?.[STORAGE_KEY])));
+        chrome.storage.local.get([STORAGE_KEY], result => {
+          const saved = result?.[STORAGE_KEY];
+          // 旧版会自动保存默认的 false，升级时统一切换一次。
+          callback(normalize(saved?.schemaVersion === 2 ? saved : { ...saved, yamlProperties: true }));
+        });
       } catch (_) {
         callback(normalize());
       }
     },
-    // 规范化后写入；关闭“记住上次使用的选项”时只保存主题和该开关本身
     save(value) {
       const normalized = normalize(value);
-      const toStore = normalized.rememberOptions
-        ? normalized
-        : normalize({ rememberOptions: false, theme: normalized.theme });
+      const toStore = { ...normalized, schemaVersion: 2 };
       try { chrome.storage.local.set({ [STORAGE_KEY]: toStore }); } catch (_) { /* 无存储权限时静默忽略 */ }
       return normalized;
     }

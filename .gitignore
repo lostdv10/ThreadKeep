@@ -1,3 +1,4 @@
 /dist/
 /tests/local/
 __pycache__/
+.vscode/

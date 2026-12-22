@@ -17,22 +17,6 @@
     } catch (error) { console.error('[ThreadKeep] 无法渲染界面：', error); }
   }
 
-  // 悬浮图标 / 收起按钮的补充样式（和 ui-assets.js 里的主样式一起注入 Shadow DOM）
-  const DOCK_CSS = `
-.tk-fab{position:fixed;z-index:100;right:26px;bottom:112px;width:46px;height:46px;padding:0;border:1px solid var(--line);border-radius:14px;background:linear-gradient(135deg,var(--accent),var(--violet));color:#fff;font:800 16px/1 'DM Mono',ui-monospace,Menlo,Consolas,monospace;letter-spacing:-.5px;cursor:pointer;box-shadow:0 10px 30px #0005;transition:transform .16s,filter .16s}
-.tk-fab:hover{transform:translateY(-2px) scale(1.05);filter:brightness(1.08)}
-.tk-fab:focus-visible,.launch-collapse:focus-visible{outline:2px solid var(--accent2);outline-offset:2px}
-/* 导出进行中且已收起时：图标右上角显示脉冲小圆点 */
-.tk-fab.busy::after{content:'';position:absolute;top:-4px;right:-4px;width:12px;height:12px;border-radius:50%;background:var(--glow);border:2px solid var(--panel);animation:tkPulse 1.1s ease-in-out infinite}
-.v6-launcher .launch-collapse{flex:0 0 auto;width:34px;min-width:0;padding:0;border:1px solid var(--line);background:transparent;color:var(--muted);font-size:17px}
-.v6-launcher .launch-collapse:hover{color:var(--ink);border-color:var(--accent2)}
-@keyframes tkPop{from{opacity:0;transform:translateY(8px) scale(.96)}to{opacity:1;transform:none}}
-@keyframes tkPulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.35);opacity:.6}}
-.tk-fab:not(.hidden),.v6-launcher:not(.hidden){animation:tkPop .18s ease-out}
-@media(max-width:600px){.tk-fab{right:10px;bottom:10px}}
-@media(prefers-reduced-motion:reduce){.tk-fab,.v6-launcher{animation:none!important}.tk-fab.busy::after{animation:none}}
-`;
-
   function create(platformInfo, platform) {
     const assets = globalThis.__TK_ASSETS__;
 
@@ -46,12 +30,10 @@
     try {
       const sheet = new CSSStyleSheet();
       sheet.replaceSync(assets.css);
-      const dockSheet = new CSSStyleSheet();
-      dockSheet.replaceSync(DOCK_CSS);
-      root.adoptedStyleSheets = [sheet, dockSheet];
+      root.adoptedStyleSheets = [sheet];
     } catch (_) {
       const style = document.createElement('style');
-      style.textContent = assets.css + DOCK_CSS;
+      style.textContent = assets.css;
       root.appendChild(style);
     }
     const shell = document.createElement('div');
@@ -62,7 +44,7 @@
     const $$ = selector => [...root.querySelectorAll(selector)];
 
     // 内容脚本在这里挂接真实逻辑
-    const hooks = { read() {}, exportToggle() {}, settingChange() {}, diagnostics() {} };
+    const hooks = { read() {}, exportToggle() {}, settingChange() {} };
 
     const previewPanel = $('#previewPanel');
     const settingsPanel = $('#settingsPanel');
@@ -102,6 +84,9 @@
 
     const { scanFields } = globalThis.__MAIE_SETTINGS__;
     for (const [key, field] of Object.entries(scanFields)) {
+      // 底部稳定次数通用，其他参数仅展示当前平台用到的项。
+      if (platform === 'chatgpt' && key === 'otherScrollDelayMs') continue;
+      if (platform !== 'chatgpt' && !['otherScrollDelayMs', 'bottomStableRounds'].includes(key)) continue;
       const row = document.createElement('label');
       row.className = 'setting-row';
       const caption = document.createElement('span');
@@ -123,16 +108,9 @@
 
     // ---------- 2. 平台适配 ----------
     $('#pageKicker').textContent = `${platformInfo.name.toUpperCase()} · 当前页面`;
-    // DeepSeek / Claude 目前只导出文字，图片和附件开关禁用并说明原因
+    $('#settingsVersion').textContent = 'v' + chrome.runtime.getManifest().version;
     if (platform !== 'chatgpt') {
-      for (const key of ['includeImages', 'includeAttachments']) {
-        const input = $(`[data-key="${key}"]`);
-        if (!input) continue;
-        input.disabled = true;
-        input.title = `${platformInfo.name} 暂不支持图片与附件打包`;
-        const label = input.closest('label');
-        if (label) { label.style.opacity = '.55'; label.style.cursor = 'not-allowed'; label.title = input.title; }
-      }
+      $('[data-key="checkIntegrity"]').closest('label').classList.add('hidden');
     }
 
     // ---------- 3. 窗口显示 / 关闭 ----------
@@ -185,7 +163,15 @@
       setCollection('读取失败', '未能读取当前页面', message);
       setStatus('READ FAILED', 'idle');
     }
+    const initialSummary = $('#pageSummary').innerHTML;
+    function clearReadPreview() {
+      $('#pageTitle').textContent = '尚未读取当前页面';
+      $('#pageSubtitle').textContent = '读取页面后，这里会显示当前对话的基本信息。';
+      $('#pageSummary').classList.add('unread');
+      setHtml($('#pageSummary'), initialSummary);
+    }
     function readCancelled() {
+      clearReadPreview();
       setCollection('读取已取消', '已取消读取', '你可以随时重新点击「读取页面」。');
       setStatus('CANCELLED', 'idle');
     }
@@ -230,15 +216,15 @@
       setRunning(true);
       setProgress(0);
     }
-    // 导出完成。options: { title, desc, files: [路径...], showResult, showTree, pageRead }
+    // 导出完成。options: { title, desc, files: [路径...] }
     function exportDone(options) {
       setRunning(false);
       $('#progressWrap').classList.add('hidden');
       const title = options.warning ? '导出完成，请核对内容' : '导出完成';
-      if (options.showResult) showResult(options.warning ? 'bad' : 'ok', title, options.desc);
-      setCollection('导出已完成', '对话归档已准备就绪', options.showResult ? '文件已交给浏览器下载。' : options.desc);
+      showResult(options.warning ? 'bad' : 'ok', title, options.desc);
+      setCollection('导出已完成', '对话归档已准备就绪', '文件已交给浏览器下载。');
       setStatus('COMPLETE', 'done');
-      if (options.showTree && options.files?.length) renderResultTree(options.files);
+      if (options.files?.length > 1) renderResultTree(options.files);
     }
     function exportCancelled(progress, pageRead) {
       setRunning(false);
@@ -251,7 +237,7 @@
       setRunning(false);
       $('#progressWrap').classList.add('hidden');
       showResult('bad', '导出失败', message);
-      setCollection('导出失败', '本次导出未完成', '没有生成归档文件。可在偏好设置中导出诊断报告以便排查。');
+      setCollection('导出失败', '本次导出未完成', '没有生成归档文件。');
       setStatus('FAILED', pageRead ? 'ready' : 'idle');
     }
 
@@ -280,7 +266,13 @@
     function renderSampleTree(settings) {
       const dir = settings.assetDirectory || 'assets';
       const name = settings.fileNameTemplate ? settings.fileNameTemplate : '对话标题';
-      fillTree($('#tree'), [`${name}.md`, `${dir}/user-001.png`, `${dir}/generated-001.webp`, `${dir}/001-附件.pdf`], 8);
+      const files = [`${name}.md`];
+      if (platform === 'chatgpt' && settings.outputFormat !== 'md') {
+        files.push(`${dir}/user-001.png`);
+        files.push(`${dir}/generated-001.webp`);
+      }
+      if (globalThis.__MAIE_SETTINGS__.shouldCaptureHtml(settings)) files.push('tests/local/samples.json');
+      fillTree($('#tree'), files, 8);
     }
 
     // ---------- 8. 提示 ----------
@@ -307,14 +299,17 @@
           else input.value = settings[key] ?? '';
         });
       }
+      const disabled = globalThis.__MAIE_SETTINGS__.disabledFields(settings, platform);
+      for (const [key, value] of Object.entries(disabled)) {
+        const input = $(`[data-key="${key}"]`);
+        if (input) input.disabled = value;
+      }
       const mdOnly = settings.outputFormat === 'md';
-      $('[data-key="captureHtml"]').disabled = mdOnly;
       $('#captureHint').textContent = mdOnly
-        ? '仅 Markdown 模式下暂停采集。请先在「导出」中选择自动或 ZIP。'
+        ? '仅 Markdown 模式下暂停采集。请先在「常规 → 导出格式」中选择自动或 ZIP。'
         : '自动模式会生成 ZIP。样本含消息 HTML 和 Markdown，可能含私人对话和资源链接。';
       const standard = settings.markdownMode === 'standard';
       $('#obsidianProperties').classList.toggle('hidden', standard);
-      $('[data-key="feedbackCallout"]').closest('label').classList.toggle('hidden', standard);
       renderSampleTree(settings);
     }
 
@@ -330,6 +325,7 @@
       }
       const value = input.type === 'checkbox' ? input.checked : input.value;
       hooks.settingChange(input.dataset.key, value);
+      if (event.type === 'change' && input.type === 'text') input.value = currentSettings[input.dataset.key];
     }
     root.addEventListener('change', onControlChange);
     root.addEventListener('input', event => { if (event.target.type === 'text') onControlChange(event); });
@@ -343,12 +339,11 @@
     $('#closePreview').addEventListener('click', closePanels);
     $('#closeSettings').addEventListener('click', closePanels);
     $('#settingsOkay').addEventListener('click', closePanels);
-    $('#diagBtn').addEventListener('click', () => hooks.diagnostics());
 
     // 设置的五个标签页
     $$('.setting-tab').forEach(tab => tab.addEventListener('click', () => {
       $$('.setting-tab').forEach(item => item.classList.toggle('active', item === tab));
-      ['general', 'export', 'content', 'format', 'theme'].forEach(id => $('#setting-' + id).classList.toggle('hidden', id !== tab.dataset.settingTab));
+      $$('.setting-pane').forEach(pane => pane.classList.toggle('hidden', pane.id !== 'setting-' + tab.dataset.settingTab));
     }));
     // 主题：点击即时切换并保存
     $$('.theme-option').forEach(button => button.addEventListener('click', () => {
@@ -385,6 +380,10 @@
       hooks, ensureAttached, applySettings, toast,
       expand: () => setDockOpen(true), collapse: () => setDockOpen(false),
       showPreview: () => showPanel(previewPanel), showSettings: () => showPanel(settingsPanel), closePanels,
+      clearReadPreview,
+      setReadActive(active) {
+        $('#readButtonText').textContent = active ? '取消读取' : '读取页面';
+      },
       readStarted, readProgress, readDone, readFailed, readCancelled,
       exportStarted, setProgress, setRunning, setDetail: text => setCollection(null, null, text),
       exportDone, exportCancelled, exportFailed

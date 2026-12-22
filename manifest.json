@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ThreadKeep",
-  "version": "3.0.2",
-  "description": "把 ChatGPT / DeepSeek / Claude 的对话归档为 Markdown 或 ZIP（含图片与附件），适合 Obsidian。",
+  "version": "3.2.0",
+  "description": "把 ChatGPT / DeepSeek / Claude 的对话归档为 Markdown 或 ZIP（含图片），适合 Obsidian。",
   "permissions": ["contextMenus", "storage"],
   "host_permissions": [
     "https://chatgpt.com/*",
@@ -23,7 +23,7 @@
         "https://chat.deepseek.com/*",
         "https://claude.ai/*"
       ],
-      "js": ["src/settings.js", "src/resources.js", "src/collector.js", "src/markdown.js", "src/exporter.js", "src/ui/ui-assets.js", "src/ui/ui.js", "src/diagnostics.js", "src/capture.js", "src/content.js"],
+      "js": ["src/settings.js", "src/resources.js", "src/collector.js", "src/markdown.js", "src/exporter.js", "src/ui/ui-assets.js", "src/ui/ui.js", "src/capture.js", "src/content.js"],
       "run_at": "document_idle"
     }
   ]
